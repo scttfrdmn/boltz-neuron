@@ -51,6 +51,43 @@ _PRECAST_A2T = os.environ.get("BOLTZ_NEURON_PRECAST_A2T", "0") == "1"
 
 _ACTIVE_DTYPE: "torch.dtype | None" = None
 
+# SP-TUNE(cast-once), fork scttfrdmn/boltz-neuron, opt-in (default off: as-published behaviour unchanged).
+# preconditioned_network_forward re-casts every fp32 tensor in network_condition_kwargs (s_inputs, s_trunk,
+# the diffusion conditioning and the whole feats dict) to the active dtype on every denoising call: dozens
+# of eager device casts per step, 200 steps per structure. Boltz passes the same tensor objects on every
+# step of one sample() call, so each cast is computed once and reused while the source tensor is
+# unchanged (same object, same in-place version counter). The cache is dropped whenever the feats dict
+# changes (a new sample() call / target). Exact: a cast of an unchanged tensor is deterministic.
+_CAST_ONCE = os.environ.get("BOLTZ_NEURON_CAST_ONCE", "0") == "1"
+
+
+class _CastCache:
+    """Per-sample cache of dtype casts keyed by source-tensor identity and version."""
+
+    def __init__(self):
+        self.owner = None  # id() of the feats dict the entries belong to
+        self.entries = {}  # id(src) -> (src, src._version, cast)
+        self.hits = 0
+        self.misses = 0
+
+    def reset_if_new(self, feats):
+        key = id(feats) if feats is not None else None
+        if key != self.owner:
+            self.owner, self.entries = key, {}
+
+    def cast(self, v, dtype):
+        e = self.entries.get(id(v))
+        if e is not None and e[0] is v and e[1] == v._version and e[2].dtype == dtype:
+            self.hits += 1
+            return e[2]
+        out = v.to(dtype)
+        self.entries[id(v)] = (v, v._version, out)
+        self.misses += 1
+        return out
+
+
+_CAST_CACHE = _CastCache()
+
 
 def _tri_mul_out_forward_clean(self, x: torch.Tensor, mask: torch.Tensor, use_kernels: bool = False) -> torch.Tensor:
     """Clean forward for TriangleMultiplicationOutgoing:
@@ -747,17 +784,22 @@ def _make_preconditioned_forward_dtype_safe(target_dtype: torch.dtype):
         their tensor values.
         """
         out = {}
+        if _CAST_ONCE:
+            _CAST_CACHE.reset_if_new(kwargs.get("feats"))
+            _to = lambda t: _CAST_CACHE.cast(t, target_dtype)  # noqa: E731
+        else:
+            _to = lambda t: t.to(target_dtype)  # noqa: E731
         for k, v in kwargs.items():
             if isinstance(v, torch.Tensor):
                 if v.is_floating_point() and v.dtype != target_dtype:
-                    out[k] = v.to(target_dtype)
+                    out[k] = _to(v)
                 else:
                     out[k] = v
             elif isinstance(v, dict):
-                out[k] = {kk: (vv.to(target_dtype) if isinstance(vv, torch.Tensor)
-                                                    and vv.is_floating_point()
-                                                    and vv.dtype != target_dtype
-                                                    else vv)
+                out[k] = {kk: (_to(vv) if isinstance(vv, torch.Tensor)
+                                          and vv.is_floating_point()
+                                          and vv.dtype != target_dtype
+                                          else vv)
                           for kk, vv in v.items()}
                 # Diagnostic only (BOLTZ_NEURON_PRECAST_A2T=1, off): pass atom_to_token as bf16 instead of
                 # int64. Not a sufficient fix for WORKAROUND(lnc2-atom-fusion).
