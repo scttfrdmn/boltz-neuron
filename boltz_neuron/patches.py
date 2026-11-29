@@ -75,13 +75,24 @@ class _CastCache:
         if key != self.owner:
             self.owner, self.entries = key, {}
 
+    @staticmethod
+    def _stamp(v):
+        # Inference tensors (Boltz predicts under torch.inference_mode) have no version counter; they cannot
+        # be modified in place outside inference mode, and these inputs are never modified while sampling,
+        # so identity + storage pointer identify them. Ordinary tensors also check the version counter.
+        try:
+            ver = v._version
+        except RuntimeError:
+            ver = None
+        return (v.data_ptr(), ver)
+
     def cast(self, v, dtype):
         e = self.entries.get(id(v))
-        if e is not None and e[0] is v and e[1] == v._version and e[2].dtype == dtype:
+        if e is not None and e[0] is v and e[1] == self._stamp(v) and e[2].dtype == dtype:
             self.hits += 1
             return e[2]
         out = v.to(dtype)
-        self.entries[id(v)] = (v, v._version, out)
+        self.entries[id(v)] = (v, self._stamp(v), out)
         self.misses += 1
         return out
 
