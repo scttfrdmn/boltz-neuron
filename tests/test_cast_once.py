@@ -57,3 +57,18 @@ def test_kwargs_cast_matches_uncached_bitwise():
         assert torch.equal(g.seen[0][k], a[k]) and g.seen[0][k].dtype == torch.bfloat16
     assert torch.equal(g.seen[0]["feats"]["ref_pos"], a["feats"]["ref_pos"])
     assert a["feats"]["atom_pad_mask"] is feats["atom_pad_mask"]  # non-float passes through
+
+
+def test_inference_mode_tensors_are_cached_without_a_version_counter():
+    # Boltz runs prediction under torch.inference_mode(): its tensors have no _version (window-9 failure).
+    P = _patches(True)
+    c = P._CastCache()
+    with torch.inference_mode():
+        feats = {"a": torch.randn(4, 3)}
+        c.reset_if_new(feats)
+        x = feats["a"]
+        y1 = c.cast(x, torch.bfloat16)
+        y2 = c.cast(x, torch.bfloat16)
+        assert y1 is y2 and c.hits == 1 and torch.equal(y1, x.to(torch.bfloat16))
+        z = torch.randn(4, 3)  # a different tensor is never served from the cache
+        assert torch.equal(c.cast(z, torch.bfloat16), z.to(torch.bfloat16))
