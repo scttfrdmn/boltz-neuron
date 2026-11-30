@@ -123,6 +123,9 @@ def _make_null_guidance_skip(orig_sample):
         if (isinstance(sa, dict) and sa.get("contact_guidance_update") and not sa.get("fk_steering")
                 and not sa.get("physical_guidance_update") and _contact_guidance_is_null(kw.get("feats"))):
             kw["steering_args"] = {**sa, "contact_guidance_update": False}
+            if not _sample.skipped:
+                print("[boltz-neuron] contact guidance skipped: no contacts or forced templates "
+                      "(BOLTZ_NEURON_SKIP_NULL_GUIDANCE=1)", flush=True)
             _sample.skipped += 1
         return orig_sample(self, *a, **kw)
 
