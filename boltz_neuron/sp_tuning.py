@@ -5,7 +5,8 @@ changes nothing, so the port runs exactly as upstream publishes it ("port as pub
 flag set is "port tuned". Each feature lives in its own module, registers itself with
 `register()`, and is installed at one of the hook points in `patches.apply_patches`:
 
-* "sampler-inner": before the max_parallel_samples wrapper (innermost AtomDiffusion.sample);
+* "sampler-inner": before the max_parallel_samples wrapper (innermost AtomDiffusion.sample); also where
+  features that swap a module-level graph function of patches.py install (first hook, trunk patches in place);
 * "sampler-outer": after it (outermost);
 * "info": no install step here; the feature is implemented inline elsewhere (listed so that
   `enabled()` reports it).
@@ -27,6 +28,7 @@ class Feature:
     stage: str
     description: str
     install: Optional[Callable[[str], str]]  # value of the flag -> summary for installed["patches"]
+    order: int = 0  # install order within a stage (stable); higher = later = outer wrapper
 
 
 FEATURES: Dict[str, Feature] = {}
@@ -38,15 +40,16 @@ def flag(env: str) -> str:
     return "" if v.lower() in OFF else v
 
 
-def register(env: str, stage: str, description: str):
-    """Decorator: register an installer for an opt-in feature."""
+def register(env: str, stage: str, description: str, order: int = 0):
+    """Decorator: register an installer for an opt-in feature. Within a stage, features install by `order`,
+    then registration order (a sampler wrapper installed later wraps the earlier ones)."""
     if stage not in STAGES:
         raise ValueError(f"unknown stage {stage!r}")
 
     def deco(fn):
         if env in FEATURES:
             raise ValueError(f"{env} registered twice")
-        FEATURES[env] = Feature(env, stage, description, fn)
+        FEATURES[env] = Feature(env, stage, description, fn, order)
         return fn
 
     return deco
@@ -69,7 +72,7 @@ def apply(installed: dict, stage: str) -> List[str]:
     """Install every enabled feature of `stage`; return their flags. No flag set: no change."""
     _load()
     done = []
-    for f in FEATURES.values():
+    for f in sorted(FEATURES.values(), key=lambda f: f.order):
         if f.stage != stage or not flag(f.env):
             continue
         try:
@@ -92,6 +95,8 @@ def _load() -> None:
     _LOADED = True
     from boltz_neuron import sp_null_guidance  # noqa: F401
     from boltz_neuron import sp_fused_step  # noqa: F401
+    from boltz_neuron import sp_trimul_layout  # noqa: F401
+    from boltz_neuron import sp_launch_counter  # noqa: F401  (order=100: the outermost sample() wrapper)
 
     register_info(
         "BOLTZ_NEURON_CAST_ONCE",

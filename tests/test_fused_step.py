@@ -387,3 +387,24 @@ def test_mode_values(monkeypatch):
             F._install("2")
     finally:
         D.AtomDiffusion.sample = sample
+
+
+def test_launch_counter_over_fused_step(port, monkeypatch):
+    """Integration (#130/#131): the counter, outermost, sees the fused glue graph every step and changes nothing."""
+    import boltz_neuron.sp_launch_counter as C
+
+    monkeypatch.setattr(C, "_DEVICE_TYPES", ("cpu",))
+    stock = D.AtomDiffusion.sample
+    inp = _inputs(24)
+    x0, _, _ = _run(F.make_fused_sample(stock, "parity"), _model(), inp, 20)
+    F.reset()
+    torch._dynamo.reset()
+    C.install_backend_hook()
+    try:
+        counted = C.make_counting_sample(F.make_fused_sample(stock, "parity"))
+        x1, _, _ = _run(counted, _model(), inp, 20)
+    finally:
+        C.uninstall_backend_hook()
+    assert torch.equal(_bits(x0), _bits(x1))
+    r = counted.reports[-1]
+    assert r["steps"] == 20 and r["compiled"] >= 20, r  # G0 + 19 G + Glast at least
