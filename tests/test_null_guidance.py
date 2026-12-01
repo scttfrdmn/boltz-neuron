@@ -1,7 +1,4 @@
 """SP-TUNE(null-guidance): skipping contact guidance without contacts/forced templates is exact."""
-import importlib
-import os
-
 import pytest
 import torch
 
@@ -9,9 +6,9 @@ diffusionv2 = pytest.importorskip("boltz.model.modules.diffusionv2")
 
 
 def _patches(on):
-    os.environ["BOLTZ_NEURON_SKIP_NULL_GUIDANCE"] = "1" if on else "0"
-    import boltz_neuron.patches as P
-    return importlib.reload(P)
+    """The null-guidance feature module (formerly inline in patches.py)."""
+    import boltz_neuron.sp_null_guidance as N
+    return N
 
 
 def _steering(contact=True, fk=False, physical=False):
@@ -53,14 +50,14 @@ def _run(sample_fn, m, steering, feats, seed=7):
 def test_predicate():
     P = _patches(True)
     f = _null_feats()
-    assert P._contact_guidance_is_null(f)
-    assert not P._contact_guidance_is_null({**f, "contact_pair_index": torch.zeros((1, 2, 1), dtype=torch.long)})
+    assert P.contact_guidance_is_null(f)
+    assert not P.contact_guidance_is_null({**f, "contact_pair_index": torch.zeros((1, 2, 1), dtype=torch.long)})
     tmpl = {"template_mask_cb": torch.ones(1, 2, 24, dtype=torch.bool)}
-    assert P._contact_guidance_is_null({**f, **tmpl, "template_force": torch.zeros(1, 2, dtype=torch.bool)})
-    assert not P._contact_guidance_is_null({**f, **tmpl, "template_force": torch.tensor([[False, True]])})
-    assert not P._contact_guidance_is_null({**f, **tmpl, "template_force": torch.zeros(1, 2, dtype=torch.long)})
-    assert not P._contact_guidance_is_null({"atom_pad_mask": torch.ones(1, 4)})  # no contact feats: leave alone
-    assert not P._contact_guidance_is_null(None)
+    assert P.contact_guidance_is_null({**f, **tmpl, "template_force": torch.zeros(1, 2, dtype=torch.bool)})
+    assert not P.contact_guidance_is_null({**f, **tmpl, "template_force": torch.tensor([[False, True]])})
+    assert not P.contact_guidance_is_null({**f, **tmpl, "template_force": torch.zeros(1, 2, dtype=torch.long)})
+    assert not P.contact_guidance_is_null({"atom_pad_mask": torch.ones(1, 4)})  # no contact feats: leave alone
+    assert not P.contact_guidance_is_null(None)
 
 
 def test_stock_sampler_guidance_on_off_bitwise_equal():
@@ -80,7 +77,7 @@ def test_wrapper_skips_only_null_unsteered_inputs():
         seen.append(kw["steering_args"])
         return None
 
-    w = P._make_null_guidance_skip(fake)
+    w = P.make_null_guidance_skip(fake)
     sa = _steering(True)
     w(None, steering_args=sa, feats=_null_feats())
     assert seen[-1]["contact_guidance_update"] is False and sa["contact_guidance_update"] is True  # copy, not mutated
@@ -99,6 +96,6 @@ def test_wrapped_stock_sampler_matches_unwrapped():
     P = _patches(True)
     m, f = _diffusion(), _null_feats()
     stock = diffusionv2.AtomDiffusion.sample
-    w = P._make_null_guidance_skip(stock)
+    w = P.make_null_guidance_skip(stock)
     assert torch.equal(_run(w, m, _steering(True), f), _run(stock, m, _steering(True), f))
     assert w.skipped == 1

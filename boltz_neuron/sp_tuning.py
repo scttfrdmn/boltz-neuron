@@ -1,0 +1,98 @@
+"""Opt-in port tuning of the scttfrdmn/boltz-neuron fork (branch sp-integration).
+
+Every feature here is OFF unless its environment variable is set. With every flag off, `apply()`
+changes nothing, so the port runs exactly as upstream publishes it ("port as published"); a
+flag set is "port tuned". Each feature lives in its own module, registers itself with
+`register()`, and is installed at one of the hook points in `patches.apply_patches`:
+
+* "sampler-inner": before the max_parallel_samples wrapper (innermost AtomDiffusion.sample);
+* "sampler-outer": after it (outermost);
+* "info": no install step here; the feature is implemented inline elsewhere (listed so that
+  `enabled()` reports it).
+
+Tracking: scttfrdmn/aws-trainium-tutorial-for-research#130.
+"""
+
+import os
+from dataclasses import dataclass
+from typing import Callable, Dict, List, Optional
+
+STAGES = ("sampler-inner", "sampler-outer", "info")
+OFF = ("", "0", "false", "no", "off")
+
+
+@dataclass(frozen=True)
+class Feature:
+    env: str
+    stage: str
+    description: str
+    install: Optional[Callable[[str], str]]  # value of the flag -> summary for installed["patches"]
+
+
+FEATURES: Dict[str, Feature] = {}
+
+
+def flag(env: str) -> str:
+    """The flag's value, or "" when unset/off."""
+    v = os.environ.get(env, "").strip()
+    return "" if v.lower() in OFF else v
+
+
+def register(env: str, stage: str, description: str):
+    """Decorator: register an installer for an opt-in feature."""
+    if stage not in STAGES:
+        raise ValueError(f"unknown stage {stage!r}")
+
+    def deco(fn):
+        if env in FEATURES:
+            raise ValueError(f"{env} registered twice")
+        FEATURES[env] = Feature(env, stage, description, fn)
+        return fn
+
+    return deco
+
+
+def register_info(env: str, description: str) -> None:
+    """Register a feature implemented inline elsewhere (no install step)."""
+    if env in FEATURES:
+        raise ValueError(f"{env} registered twice")
+    FEATURES[env] = Feature(env, "info", description, None)
+
+
+def enabled() -> List[str]:
+    """Flags that are set, in registration order."""
+    _load()
+    return [e for e in FEATURES if flag(e)]
+
+
+def apply(installed: dict, stage: str) -> List[str]:
+    """Install every enabled feature of `stage`; return their flags. No flag set: no change."""
+    _load()
+    done = []
+    for f in FEATURES.values():
+        if f.stage != stage or not flag(f.env):
+            continue
+        try:
+            summary = f.install(flag(f.env)) if f.install else f.description
+            installed["patches"].append(f"{summary} ({f.env}={flag(f.env)})")
+            done.append(f.env)
+        except (ImportError, AttributeError) as e:
+            installed["patches"].append(f"{f.env} SKIPPED: {e}")
+    return done
+
+
+_LOADED = False
+
+
+def _load() -> None:
+    """Import the feature modules (they register on import)."""
+    global _LOADED
+    if _LOADED:
+        return
+    _LOADED = True
+    from boltz_neuron import sp_null_guidance  # noqa: F401
+
+    register_info(
+        "BOLTZ_NEURON_CAST_ONCE",
+        "preconditioned forward kwargs casts cached per sample() call (patches.py, exact)",
+    )

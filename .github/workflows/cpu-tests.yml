@@ -1,0 +1,25 @@
+# CPU tests of the fork's opt-in tuning (no Neuron device needed). Tutorial #130.
+name: cpu-tests
+on:
+  push:
+    branches: ["sp-*"]
+  pull_request:
+    branches: ["sp-*"]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU torch, Boltz 2.2.1, pytest
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "boltz==2.2.1" pytest
+      - name: Tests
+        run: python -m pytest -q tests
