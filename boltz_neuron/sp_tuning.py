@@ -91,6 +91,7 @@ def _load() -> None:
         return
     _LOADED = True
     from boltz_neuron import sp_null_guidance  # noqa: F401
+    from boltz_neuron import sp_fused_step  # noqa: F401
 
     register_info(
         "BOLTZ_NEURON_CAST_ONCE",

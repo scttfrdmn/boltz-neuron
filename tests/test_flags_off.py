@@ -20,7 +20,8 @@ def all_off(monkeypatch):
 
 def test_registry_lists_every_fork_feature():
     sp_tuning.enabled()
-    assert {"BOLTZ_NEURON_CAST_ONCE", "BOLTZ_NEURON_SKIP_NULL_GUIDANCE"} <= set(sp_tuning.FEATURES)
+    assert {"BOLTZ_NEURON_CAST_ONCE", "BOLTZ_NEURON_SKIP_NULL_GUIDANCE",
+            "BOLTZ_NEURON_FUSED_STEP"} <= set(sp_tuning.FEATURES)
     for f in sp_tuning.FEATURES.values():
         assert f.env.startswith("BOLTZ_NEURON_")  # recorded by the harness manifest prefix
         assert f.stage in sp_tuning.STAGES
@@ -55,4 +56,20 @@ def test_a_flag_installs_only_its_feature(all_off, monkeypatch):
     assert installed["patches"] == [
         "AtomDiffusion.sample -> contact guidance off without contacts/forced templates (exact) "
         "(BOLTZ_NEURON_SKIP_NULL_GUIDANCE=1)"
+    ]
+
+
+@pytest.mark.parametrize("value,mode", [("1", "parity"), ("fp32", "fp32")])
+def test_fused_step_flag_installs_inner_only(all_off, monkeypatch, value, mode):
+    before = diffusionv2.AtomDiffusion.sample
+    monkeypatch.setenv("BOLTZ_NEURON_FUSED_STEP", value)
+    installed = {"patches": []}
+    assert sp_tuning.apply(installed, "sampler-outer") == []
+    assert diffusionv2.AtomDiffusion.sample is before
+    assert sp_tuning.apply(installed, "sampler-inner") == ["BOLTZ_NEURON_FUSED_STEP"]
+    assert diffusionv2.AtomDiffusion.sample.__wrapped__ is before
+    assert diffusionv2.AtomDiffusion.sample.mode == mode
+    assert installed["patches"] == [
+        f"AtomDiffusion.sample -> fused diffusion step ({mode}; 3 randn + 1 glue graph + score model per step) "
+        f"(BOLTZ_NEURON_FUSED_STEP={value})"
     ]
