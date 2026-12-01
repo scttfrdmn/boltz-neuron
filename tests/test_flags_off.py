@@ -20,8 +20,8 @@ def all_off(monkeypatch):
 
 def test_registry_lists_every_fork_feature():
     sp_tuning.enabled()
-    assert {"BOLTZ_NEURON_CAST_ONCE", "BOLTZ_NEURON_SKIP_NULL_GUIDANCE",
-            "BOLTZ_NEURON_TRIMUL_LAYOUT"} <= set(sp_tuning.FEATURES)
+    assert {"BOLTZ_NEURON_CAST_ONCE", "BOLTZ_NEURON_SKIP_NULL_GUIDANCE", "BOLTZ_NEURON_TRIMUL_LAYOUT",
+            "BOLTZ_NEURON_COUNT_LAUNCHES"} <= set(sp_tuning.FEATURES)
     for f in sp_tuning.FEATURES.values():
         assert f.env.startswith("BOLTZ_NEURON_")  # recorded by the harness manifest prefix
         assert f.stage in sp_tuning.STAGES
