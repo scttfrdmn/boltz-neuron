@@ -5,7 +5,8 @@ changes nothing, so the port runs exactly as upstream publishes it ("port as pub
 flag set is "port tuned". Each feature lives in its own module, registers itself with
 `register()`, and is installed at one of the hook points in `patches.apply_patches`:
 
-* "sampler-inner": before the max_parallel_samples wrapper (innermost AtomDiffusion.sample);
+* "sampler-inner": before the max_parallel_samples wrapper (innermost AtomDiffusion.sample); also where
+  features that swap a module-level graph function of patches.py install (first hook, trunk patches in place);
 * "sampler-outer": after it (outermost);
 * "info": no install step here; the feature is implemented inline elsewhere (listed so that
   `enabled()` reports it).
@@ -91,6 +92,7 @@ def _load() -> None:
         return
     _LOADED = True
     from boltz_neuron import sp_null_guidance  # noqa: F401
+    from boltz_neuron import sp_trimul_layout  # noqa: F401
 
     register_info(
         "BOLTZ_NEURON_CAST_ONCE",
