@@ -6,14 +6,14 @@ with keys on partitions, so P^T comes out of the exp in the layout the PV matmul
 stabiliser m enters the QK contraction as an extra row ([K | 1] . [Q | -m / scale]); it is not a row max. Any m
 gives the same softmax (it cancels between numerator and denominator up to rounding) as long as the exponents
 stay in range: with mx = max_k logit,
-    * m < mx - ~60: exp(.) * J * |v| can overflow the fp32 PSUM (inf / NaN);
+    * m < mx - ~80: exp(.) * J * |v| can overflow the fp32 PSUM (inf / NaN);
     * m > mx + ~87: every exp underflows (fp32 / bf16 normal floor e^-87.3): the row's denominator is 0.
 bf16 rounding of -m / scale moves m by < 2^-9 |m|, far inside that window.
 
 stabiliser() uses an upper bound that costs O(B J D) (no QK^T), shifted down by O_MARGIN:
     m_up = max_k bias[h, q, k] + scale * |q| * max_k |k|     (Cauchy-Schwarz over the real keys; m_up >= mx)
     m    = m_up - O_MARGIN
-so exp(.) <= e^40 always (no overflow: J * |v| * e^40 << fp32 max for J <= 2048, |v| < 1e15), and a row underflows
+so exp(.) <= e^40 always (no overflow: J * |v| * e^40 << fp32 max for J <= 2048, |v| < 1e17), and a row underflows
 only if the Cauchy-Schwarz gap m_up - mx exceeds O_MARGIN + 87 = 127. Measured gaps (scripts/k24v2_sim.py loose,
 Boltz-2 weights; tests/test_k24v2.py): see the K-24 v2 report on tutorial #79. looseness() also counts the rows at
 risk from the attained diagonal logit L (mx >= L), so a caller can check an input without the full QK^T.
@@ -24,7 +24,6 @@ padded row) gives exp(.) = 0 everywhere, a zero denominator and output 0 (the ke
 k24_tri_attn replaces padded rows by the uniform average of v outside the kernel, as for the current kernel.
 """
 import math
-import os
 
 import torch
 
@@ -33,40 +32,39 @@ UNDERFLOW = 87.0    # exp(-87.3) is the fp32 / bf16 smallest normal
 M_FLOOR = -3.0e4    # rows whose keys are all masked: m would be ~-1e9 and -m/scale would cancel the -1e9 bias
 
 SUPPORTED_D = (32,)
+SUPPORTED_H = (4,)  # Boltz-2 pairwise_num_heads; the kernel is generic in H, but only H = 4 is validated
 MAX_J = 2048        # SBUF: two resident [128, J/128, J] bf16 bias tiles + working set
 
 
-def impl():
-    """BOLTZ_NEURON_K24_IMPL: "cte" (default, the vendored attention_cte) or "v2" (this kernel)."""
-    v = os.environ.get("BOLTZ_NEURON_K24_IMPL", "cte").strip().lower()
-    return v or "cte"
-
-
 def supported(J, D, H, rows):
-    """(ok, reason): shapes the v2 kernel handles; the caller falls back to the current kernel otherwise.
-    J % 128 == 0 is NOT required: a partial last key tile / q block is handled. J % 32 is (Boltz pads to 32)."""
+    """(ok, reason): shapes the v2 kernel handles (and that the simulator validated); the caller falls back to the
+    current kernel otherwise. J % 128 == 0 is NOT required: a partial last key tile / q block is handled."""
     if D not in SUPPORTED_D:
         return False, f"D={D} (v2 needs D=32)"
+    if H not in SUPPORTED_H:
+        return False, f"H={H} (v2 validated for H=4)"
     if J % 32 or J > MAX_J or J < 32:
-        return False, f"J={J} (v2 needs J % 32 == 0, 32 <= J <= {MAX_J})"
-    if H < 1 or rows < 1:
-        return False, f"H={H}, rows={rows}"
-    if (H * rows) % 2:
-        return False, f"batch {H * rows} odd (LNC=2 splits it over two cores)"
+        return False, f"N={J} (v2 needs N % 32 == 0, 32 <= N <= {MAX_J})"
+    if rows < 1 or (H * rows) % 2:
+        return False, f"batch {H * rows} per call (LNC=2 splits it over two cores)"
     return True, ""
+
+
+def stabiliser_from_norms(qn, kn, bmax, key_ok, scale, o_margin=O_MARGIN):
+    """m from |q| [..., H, R, J], |k| [..., H, R, J] and bmax [H, J] (= max_k bias[h, q, k], key mask folded in):
+    m = bmax + scale |q| max_{real k} |k| - o_margin, clamped at M_FLOOR. Layout-free: k24_tri_attn passes norms
+    of its q^T / k^T [.., D, J] tensors."""
+    kmax = (kn * key_ok.to(kn.dtype)).amax(-1, keepdim=True)                  # [..., H, R, 1]
+    return (bmax.unsqueeze(-2) + scale * qn * kmax - o_margin).clamp(min=M_FLOOR)
 
 
 def stabiliser(q, k, bias, key_ok, scale, o_margin=O_MARGIN, detail=False):
     """m for the v2 kernel. q, k: [..., H, R, J, D] (any leading dims; R = rows); bias: [H, J, J] fp32 with the key
     mask folded in (masked keys ~ -1e9); key_ok: [J] bool. Returns m [..., H, R, J] fp32 (and m_up if detail)."""
-    qf, kf = q.float(), k.float()
-    bmax = bias.amax(-1)                                                       # [H, J]: real keys win when any exist
-    kn = torch.linalg.vector_norm(kf, dim=-1) * key_ok.to(kf.dtype)            # [..., H, R, J]
-    kmax = kn.amax(-1, keepdim=True)                                           # [..., H, R, 1]
-    qn = torch.linalg.vector_norm(qf, dim=-1)
-    m_up = bmax.unsqueeze(-2) + scale * qn * kmax
-    m = (m_up - o_margin).clamp(min=M_FLOOR)
-    return (m, m_up) if detail else m
+    qn = q.float().pow(2).sum(-1).sqrt()
+    kn = k.float().pow(2).sum(-1).sqrt()
+    m = stabiliser_from_norms(qn, kn, bias.amax(-1), key_ok, scale, o_margin)
+    return (m, m + o_margin) if detail else m
 
 
 def kernel_inputs(q, k, v, bias, key_ok, scale):
@@ -120,8 +118,17 @@ def looseness(q, k, bias, key_ok, scale, o_margin=O_MARGIN):
     qs = torch.tensor([0.5, 0.99, 0.9999], dtype=d)
     sub = gu[torch.randperm(gu.numel(), generator=torch.Generator().manual_seed(0))[:1 << 20]]
     box = qf_box_gap(q, k, bias, key_ok, scale, mx)
+    # centred Cauchy-Schwarz: max_k q.k <= q.mu + |q| max_k |k - mu| (mu = mean real key); a diagnostic only
+    kd = k.to(d)
+    okf = key_ok.to(d).view(1, 1, -1, 1)
+    mu = (kd * okf).sum(-2, keepdim=True) / okf.sum().clamp(min=1)
+    rad = ((kd - mu).pow(2).sum(-1).sqrt() * key_ok.to(d)).amax(-1)            # [H, R]
+    m_c = bias.to(d).amax(-1).unsqueeze(-2) + scale * ((q.to(d) * mu).sum(-1) + q.to(d).pow(2).sum(-1).sqrt()
+                                                        * rad.unsqueeze(-1))
+    ccs = torch.minimum(m_c, m_up.to(d)) - mx
     return {"cs_gap_mean": gu.mean().item(), "cs_gap_q50_99_9999": torch.quantile(sub, qs).tolist(),
             "cs_gap_max": gu.max().item(), "cs_gap_max_all_q": gall.max().item(), "box_gap_max": box,
+            "min_cs_ccs_gap_max": ccs[real_q].max().item(), "min_cs_ccs_gap_mean": ccs[real_q].mean().item(),
             "underflow_rows": int(((m.to(d) - mx) > UNDERFLOW).sum().item()),
             "overflow_rows": int(((mx - m.to(d)) > o_margin + 1e-3).sum().item()),
             "at_risk_rows": int(((m_up.to(d) - lo) > o_margin + UNDERFLOW)[real_q].sum().item()),

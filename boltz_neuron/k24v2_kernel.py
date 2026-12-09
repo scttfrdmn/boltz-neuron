@@ -68,8 +68,8 @@ def bias_on_dve(c, frac):
 
 
 @nki.jit
-def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, bias_dve=0.0, group=2, s_bufs=3, p_bufs=3,
-                    o_bufs=2, lag=2, dge="none", onezero=False):
+def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", bias_dve=0.0, group=2, s_bufs=None,
+                    p_bufs=3, o_bufs=2, lag=2, dge="none", onezero=False):
     """softmax(scale * (q k^T + biasT[h]^T) - m) v per batch. See the module docstring.
 
     PV: P^T is the moving operand (<= 512 q columns), V' = [V | 1] stationary [keys, 33]; O'^T and the denominator
@@ -88,7 +88,11 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, bias_dve=0.0, group=2, s_
     assert tuple(kT.shape) == (B, D, J) and tuple(v.shape) == (B, J, D), (kT.shape, v.shape)
     assert tuple(negm.shape) == (B, 1, J) and tuple(biasT.shape) == (H, J, J), (negm.shape, biasT.shape)
     assert D == 32, "K-24 v2: D must be 32 (denominator row at partition 32 for nc_stream_shuffle)"
-    out = nl.ndarray((B, D, J), dtype=qT.dtype, buffer=nl.shared_hbm)
+    assert norm in ("pe", "dve") and evict in ("act", "dve"), (norm, evict)
+    tp = norm == "pe"
+    if s_bufs is None:      # PSUM: 8 banks of 2 KiB per partition; norm="pe" needs room for the transposes
+        s_bufs = 2 if tp else 3
+    out = nl.ndarray((B, J, D) if tp else (B, D, J), dtype=qT.dtype, buffer=nl.shared_hbm)
 
     grid_ndim = nl.program_ndim()
     nprog, pid = (nl.num_programs(axes=0), nl.program_id(axis=0)) if grid_ndim != 0 else (1, 0)
@@ -115,11 +119,19 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, bias_dve=0.0, group=2, s_
     p_sb = [nl.ndarray((PMAX, gmax, QBLK), dtype=nl.bfloat16, buffer=nl.sbuf) for _ in range(p_bufs)]
     sf_sb = ([nl.ndarray((PMAX, gmax, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(2)]
              if bias_dve > 0 else None)
-    o_sb = [nl.ndarray((D, J), dtype=qT.dtype, buffer=nl.sbuf) for _ in range(2)]
     o_ps = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.psum) for _ in range(o_bufs)]
-    r_sb = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
-    w_sb = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
-    l_sb = [nl.ndarray((D, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
+    if tp:
+        nch = QBLK // PMAX
+        ident32 = nl.shared_identity_matrix(PMAX, dtype=nl.float32)
+        oe_sb = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
+        t_ps = [nl.ndarray((PMAX, nch, Da), dtype=nl.float32, buffer=nl.psum) for _ in range(o_bufs)]
+        r_sb = [nl.ndarray((PMAX, nch), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
+        o_sb = [nl.ndarray((PMAX, (J + PMAX - 1) // PMAX, D), dtype=qT.dtype, buffer=nl.sbuf) for _ in range(2)]
+    else:
+        o_sb = [nl.ndarray((D, J), dtype=qT.dtype, buffer=nl.sbuf) for _ in range(2)]
+        r_sb = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
+        w_sb = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
+        l_sb = [nl.ndarray((D, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
     # constant rows: K' = [K | 1] (row D), V' = [V | 1] (column D); the loads below never write them
     for s in range(nq):
         nisa.memset(k_sb[s][D:Da, :], value=1.0)
@@ -185,7 +197,38 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, bias_dve=0.0, group=2, s_
 
     def normalise(bi, b, qi, ob):
         q0, qn = qblks[qi]
-        op, r, w, lb = o_ps[ob], r_sb[ob], w_sb[ob], l_sb[ob]
+        op = o_ps[ob]
+        if tp:
+            # O'^T [D + 1, q] -> SBUF (fp32) -> PE transposes (bit-exact, fp32) -> O' [q, D + 1] per 128-q chunk: the
+            # denominator becomes a per-partition scalar, so 1 / l is a [128, chunks] reciprocal and the output is
+            # q-major (the current kernel's o [B, J, D] layout).
+            oe, tps, r, os_ = oe_sb[ob], t_ps[ob], r_sb[ob], o_sb[bi % 2]
+            if evict == "act":
+                nisa.activation(dst=oe[:, :qn], op=nl.copy, data=op[:, :qn])
+            else:
+                nisa.tensor_copy(dst=oe[:, :qn], src=op[:, :qn])
+            chunks = [(c0, min(PMAX, qn - c0)) for c0 in range(0, qn, PMAX)]
+            for ci, (c0, n) in enumerate(chunks):
+                nisa.nc_matmul(tps[:n, ci, :], oe[:, c0:c0 + n], ident32[:Da, :Da], is_transpose=True)
+            nfull = sum(1 for _, n in chunks if n == PMAX)
+            if nfull:
+                nisa.tensor_scalar(dst=r[:, 0:nfull], data=tps[:, 0:nfull, D], op0=nl.maximum, operand0=L_FLOOR)
+                nisa.reciprocal(dst=r[:, 0:nfull], data=r[:, 0:nfull])
+            if nfull < len(chunks):
+                n = chunks[-1][1]
+                nisa.tensor_scalar(dst=r[:n, nfull:nfull + 1], data=tps[:n, nfull, D:Da], op0=nl.maximum,
+                                   operand0=L_FLOOR)
+                nisa.reciprocal(dst=r[:n, nfull:nfull + 1], data=r[:n, nfull:nfull + 1])
+            for ci, (c0, n) in enumerate(chunks):
+                cg = (q0 + c0) // PMAX
+                nisa.tensor_scalar(dst=os_[:n, cg, :], data=tps[:n, ci, 0:D], op0=nl.multiply,
+                                   operand0=r[:n, ci:ci + 1])
+            if qi == len(qblks) - 1:
+                for cg in range((J + PMAX - 1) // PMAX):
+                    n = min(PMAX, J - cg * PMAX)
+                    _dma(out[b, cg * PMAX:cg * PMAX + n, :], os_[:n, cg, :], dge)
+            return
+        r, w, lb = r_sb[ob], w_sb[ob], l_sb[ob]
         nisa.tensor_scalar(dst=r[D:Da, :qn], data=op[D:Da, :qn], op0=nl.maximum, operand0=L_FLOOR)
         nisa.reciprocal(dst=w[D:Da, :qn], data=r[D:Da, :qn])
         nisa.nc_stream_shuffle(src=w[D:Da, :qn], dst=lb[:, :qn], shuffle_mask=[0] * 32)
