@@ -20,6 +20,8 @@ Off device (no torch_neuronx):
 On trn2 (one NeuronCore, LNC=2):
   python scripts/k24_bench.py --out k24.jsonl --md k24.md          # sweep, combo, summary
   python scripts/k24_bench.py --phase summary --out k24.jsonl      # summary of an existing results file
+  python scripts/k24_bench.py --phase profile --n 416 960 --reps 2 --warmup 1 --out k24.jsonl
+                                                      # device-level traces + neuron-explorer summaries (W2b)
 Output: one JSON line per (config, N, node) in --out (ms median / p10 / p90 / min / pipelined, errors vs fp32,
 the knob values the code actually used), and a markdown summary.
 """
@@ -669,6 +671,113 @@ def run_sweep(a, cfgs):
     print(md)
 
 
+# ------------------------------------------------------------------------------- device profile (W2b, #79)
+
+# Runtime inspect, device level. TorchNeuron (PJRT) executes asynchronously, and the runtime writes the device trace
+# (.ntff) only in session mode there (Neuron Explorer capture guide, SDK 2.34). The output directory then holds
+# neff_<id>.neff next to <id>_instid_<i>_vnc_<v>.ntff, so each trace names its own NEFF (the system trace's
+# module.neff_<hash> names do not map to NEFF cache files).
+PROFILE_ENV = {"NEURON_RT_INSPECT_ENABLE": "1", "NEURON_RT_INSPECT_DEVICE_PROFILE": "session"}
+
+
+def profile_configs(a, cfgs):
+    """The configs the profile phase captures: default, plus --only names and --config extras (not the sweep)."""
+    only = set(a.only or ())
+    return [c for c in cfgs if c["name"] == "default" or c["name"] in only or c.get("knob") == "custom"]
+
+
+def profile_env(a, cfg, out_dir):
+    env = child_env(a, cfg)
+    env.update(PROFILE_ENV)
+    env["NEURON_RT_INSPECT_OUTPUT_DIR"] = out_dir
+    if a.nki_debug_info:
+        env["NKI_DEBUG_INFO"] = "True"   # compile time: kernel source + NKI call stack in the profile (recompiles)
+    return env
+
+
+def profile_pairs(d):
+    """{id: {"neff": path | None, "ntff": [paths]}} under a runtime inspect output directory."""
+    out = {}
+    for root, _, files in os.walk(d):
+        for f in sorted(files):
+            p = os.path.join(root, f)
+            if f.startswith("neff_") and f.endswith(".neff"):
+                out.setdefault(f[len("neff_"):-len(".neff")], {"neff": None, "ntff": []})["neff"] = p
+            elif f.endswith(".ntff"):
+                out.setdefault(f.split("_", 1)[0], {"neff": None, "ntff": []})["ntff"].append(p)
+    return out
+
+
+def run_profile(a, cfgs):
+    """One worker per (config, N, node), each with its own inspect directory, then `neuron-explorer view`."""
+    root = os.path.abspath(a.profile_root or os.path.join(os.path.dirname(os.path.abspath(a.out)), "k24_profile"))
+    os.makedirs(root, exist_ok=True)
+    log, jl = os.path.join(root, "profile.log"), os.path.join(root, "profile.jsonl")
+    me = [a.python, os.path.abspath(__file__)]
+    renv = {k: v for k, v in os.environ.items() if k not in MODULE_ENVS}
+    renv.update(TORCH_DEVICE_BACKEND_AUTOLOAD="0", PYTHONPATH=REPO + os.pathsep + renv.get("PYTHONPATH", ""))
+    rc, _ = _spawn(me + ["--make-ref"] + _common_args(a), renv, log, a.timeout, echo=True)
+    if rc != 0:
+        raise SystemExit(f"reference subprocess failed (rc={rc}); see {log}")
+    done = {(r["config_id"], r["N"], r["node"]) for r in _load_rows(jl) if r.get("ntffs")}
+    explorer = a.explorer if (os.path.sep in a.explorer or _which(a.explorer)) else None
+    if explorer is None:
+        print(f"[k24-bench] {a.explorer} not found: traces are captured but not summarised", flush=True)
+    rows = []
+    for cfg in profile_configs(a, cfgs):
+        for n in a.n:
+            for node in a.nodes:
+                if a.resume and (cfg["id"], n, node) in done:
+                    print(f"[k24-bench] profile {cfg['name']} N={n} {node}: in {jl}, skipped (--resume)", flush=True)
+                    continue
+                d = os.path.join(root, cfg["id"], f"n{n}-{node}")
+                if os.path.isdir(d) and os.listdir(d):
+                    raise SystemExit(f"{d} is not empty: move it away or use --resume")
+                os.makedirs(d, exist_ok=True)
+                one = argparse.Namespace(**{**vars(a), "n": [n], "nodes": [node]})
+                t = time.time()
+                rc, got = _spawn(me + ["--worker", json.dumps(cfg)] + _common_args(one), profile_env(a, cfg, d), log,
+                                 a.timeout, a.verbose)
+                pairs = profile_pairs(d)
+                row = {"bench": "k24-profile", "config": cfg["name"], "config_id": cfg["id"], "env": cfg["env"],
+                       "N": n, "node": node, "dir": d, "rc": rc, "wall_s": round(time.time() - t, 1),
+                       "neffs": sum(1 for p in pairs.values() if p["neff"]),
+                       "ntffs": sum(len(p["ntff"]) for p in pairs.values()),
+                       "unpaired_ntff": sorted(i for i, p in pairs.items() if p["ntff"] and not p["neff"]),
+                       "nki_debug_info": bool(a.nki_debug_info),
+                       # timings under profiling: for orientation only, never a sweep result
+                       "timing_profiled": {k: got[0][k] for k in ("ms_median", "ms_min", "rel_l2", "error")
+                                           if got and k in got[0]}}
+                if explorer and row["ntffs"]:
+                    sp = os.path.join(d, "summary.txt")
+                    with open(sp, "w") as f:
+                        try:
+                            row["explorer_rc"] = subprocess.run(
+                                [explorer, "view", "-d", d, "--output-format", "summary-text"], stdout=f,
+                                stderr=subprocess.STDOUT, timeout=a.timeout).returncode
+                        except subprocess.TimeoutExpired:
+                            row["explorer_rc"] = "timeout"
+                    row["summary"] = sp
+                if not row["ntffs"]:
+                    row["error"] = (f"no .ntff under {d} (worker rc={rc}); is NEURON_RT_INSPECT_DEVICE_PROFILE=session "
+                                    f"honoured by this runtime?")
+                with open(jl, "a") as f:
+                    f.write(json.dumps(row) + "\n")
+                rows.append(row)
+                print(f"[k24-bench] profile {cfg['name']} N={n} {node}: rc={rc}, {row['neffs']} NEFF / "
+                      f"{row['ntffs']} NTFF, {row['wall_s']} s -> {d}" + (f" ERROR {row['error']}" if row.get("error")
+                                                                          else ""), flush=True)
+    return rows
+
+
+def _which(prog):
+    for p in os.environ.get("PATH", "").split(os.pathsep):
+        f = os.path.join(p, prog)
+        if os.path.isfile(f) and os.access(f, os.X_OK):
+            return f
+    return None
+
+
 # ------------------------------------------------------------------------------------ CPU reference check
 
 class EmulatedCTE:
@@ -847,8 +956,13 @@ def parser():
     m.add_argument("--worker", metavar="JSON", help=argparse.SUPPRESS)
     m.add_argument("--make-ref", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--quick", action="store_true", help="--cpu-reference-check on fewer shapes")
-    ap.add_argument("--phase", choices=("all", "sweep", "combo", "summary"), default="all",
-                    help="sweep: one-at-a-time; combo: winners of the rows in --out; summary: markdown only")
+    ap.add_argument("--phase", choices=("all", "sweep", "combo", "summary", "profile"), default="all",
+                    help="sweep: one-at-a-time; combo: winners of the rows in --out; summary: markdown only; "
+                         "profile: device-level traces of default (+ --only / --config) per N and node")
+    ap.add_argument("--profile-root", default=None, help="profile phase output (default: <out dir>/k24_profile)")
+    ap.add_argument("--explorer", default="neuron-explorer", help="profile phase: neuron-explorer executable")
+    ap.add_argument("--nki-debug-info", action="store_true",
+                    help="profile phase: compile with NKI_DEBUG_INFO=True (kernel source in the trace; recompiles)")
     ap.add_argument("--n", type=int, nargs="+", default=list(NS_DEFAULT), help="padded token counts")
     ap.add_argument("--nodes", nargs="+", choices=NODES, default=list(NODES))
     ap.add_argument("--reps", type=int, default=20)
@@ -907,6 +1021,9 @@ def main(argv=None):
     bad = [f"{c['name']}: {e}" for c in cfgs for e in validate(c["env"])[0]]
     if bad:
         raise SystemExit("invalid configurations:\n  " + "\n  ".join(bad))
+    if a.phase == "profile":
+        rows = run_profile(a, cfgs)
+        return 1 if any(r.get("error") for r in rows) else 0
     run_sweep(a, cfgs)
     return 0
 

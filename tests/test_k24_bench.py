@@ -259,3 +259,82 @@ def test_reference_and_worker_plumbing_on_cpu(tmp_path, monkeypatch, capsys):
     finally:
         monkeypatch.delenv(P + "I_CHUNK")
         importlib.reload(K)
+
+
+def _fake_profile_spawn(calls, ntff=True):
+    """A worker that 'captures': writes neff_<id>.neff + <id>_instid_0_vnc_0.ntff into its inspect directory."""
+    def fake_spawn(cmd, env, log_path, timeout, echo):
+        calls.append((cmd, env))
+        if "--make-ref" in cmd:
+            return 0, []
+        d = env["NEURON_RT_INSPECT_OUTPUT_DIR"]
+        sub = os.path.join(d, "i-0abc_pid_42")
+        os.makedirs(sub, exist_ok=True)
+        open(os.path.join(sub, "neff_123.neff"), "wb").close()
+        if ntff:
+            open(os.path.join(sub, "123_instid_0_vnc_0.ntff"), "wb").close()
+            open(os.path.join(sub, "999_instid_0_vnc_0.ntff"), "wb").close()     # no NEFF next to it
+        cfg = json.loads(cmd[cmd.index("--worker") + 1])
+        n, nd = int(cmd[cmd.index("--n") + 1]), cmd[cmd.index("--nodes") + 1]
+        return 0, [{"config": cfg["name"], "N": n, "node": nd, "ms_median": 50.0, "ms_min": 49.0, "rel_l2": 0.02}]
+    return fake_spawn
+
+
+def test_profile_phase_with_faked_capture(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(B, "_spawn", _fake_profile_spawn(calls))
+    exp = tmp_path / "neuron-explorer"
+    exp.write_text('#!/bin/sh\necho "summary of $3"\n')
+    exp.chmod(0o755)
+    root = tmp_path / "prof"
+    argv = ["--phase", "profile", "--n", "416", "960", "--reps", "2", "--warmup", "1", "--out", str(tmp_path / "k.jsonl"),
+            "--profile-root", str(root), "--explorer", str(exp), "--config", "rt:K24_ROWMAX=scalar",
+            "--cache-root", str(tmp_path / "cache")]
+    assert B.main(argv) == 0
+    workers = [(json.loads(c[c.index("--worker") + 1]), c, e) for c, e in calls if "--worker" in c]
+    # default + the --config extra (never the sweep matrix), one worker per (config, N, node)
+    assert sorted({w[0]["name"] for w in workers}) == ["default", "rt"]
+    assert len(workers) == 2 * 2 * len(B.NODES)
+    for cfg, cmd, env in workers:
+        assert env["NEURON_RT_INSPECT_ENABLE"] == "1" and env["NEURON_RT_INSPECT_DEVICE_PROFILE"] == "session"
+        n, nd = cmd[cmd.index("--n") + 1], cmd[cmd.index("--nodes") + 1]
+        assert cmd[cmd.index("--n") + 2].startswith("--") and cmd[cmd.index("--nodes") + 2].startswith("--")
+        assert env["NEURON_RT_INSPECT_OUTPUT_DIR"] == str(root / cfg["id"] / f"n{n}-{nd}")
+        assert {k: v for k, v in env.items() if k.startswith(P)} == cfg["env"]
+        assert "NKI_DEBUG_INFO" not in env
+    rows = [json.loads(ln) for ln in open(root / "profile.jsonl")]
+    assert len(rows) == 8 and all(r["bench"] == "k24-profile" and not r.get("error") for r in rows)
+    r = rows[0]
+    assert (r["neffs"], r["ntffs"], r["unpaired_ntff"], r["explorer_rc"]) == (1, 2, ["999"], 0)
+    assert open(r["summary"]).read().strip() == f"summary of {r['dir']}"
+    assert r["timing_profiled"] == {"ms_median": 50.0, "ms_min": 49.0, "rel_l2": 0.02}
+    # a re-run refuses to mix traces into a non-empty directory; --resume skips what is captured
+    with pytest.raises(SystemExit, match="not empty"):
+        B.main(argv)
+    calls.clear()
+    assert B.main(argv + ["--resume"]) == 0
+    assert not [c for c, _ in calls if "--worker" in c]
+
+
+def test_profile_phase_without_ntff_fails(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(B, "_spawn", _fake_profile_spawn(calls, ntff=False))
+    argv = ["--phase", "profile", "--n", "416", "--nodes", "start", "--out", str(tmp_path / "k.jsonl"),
+            "--profile-root", str(tmp_path / "prof"), "--explorer", "no-such-explorer-binary", "--nki-debug-info",
+            "--cache-root", str(tmp_path / "cache")]
+    assert B.main(argv) == 1
+    (_, env), = [(c, e) for c, e in calls if "--worker" in c]
+    assert env["NKI_DEBUG_INFO"] == "True"
+    (row,) = [json.loads(ln) for ln in open(tmp_path / "prof" / "profile.jsonl")]
+    assert row["ntffs"] == 0 and "session" in row["error"] and "summary" not in row
+
+
+def test_profile_pairs(tmp_path):
+    for f in ("a/neff_7.neff", "a/7_instid_0_vnc_0.ntff", "a/7_instid_0_vnc_1.ntff", "b/8_instid_0_vnc_0.ntff",
+              "b/other.json"):
+        p = tmp_path / f
+        p.parent.mkdir(exist_ok=True)
+        p.write_bytes(b"")
+    got = B.profile_pairs(str(tmp_path))
+    assert set(got) == {"7", "8"} and got["7"]["neff"].endswith("neff_7.neff") and len(got["7"]["ntff"]) == 2
+    assert got["8"] == {"neff": None, "ntff": [str(tmp_path / "b" / "8_instid_0_vnc_0.ntff")]}
