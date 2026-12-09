@@ -63,7 +63,7 @@ def run_v2(q, k, v, bias, key_ok, scale, **kw):
     dt = time.time() - t
     Hh, R, J, Dd = q.shape
     emu = V.emulate(qT, kT, vb, negm, biasT, scale=scale)
-    o = o.reshape(Hh, R, J, Dd) if kw.get("pv") == "stationary" else o.reshape(Hh, R, Dd, J).transpose(-1, -2)
+    o = o.reshape(Hh, R, Dd, J).transpose(-1, -2)
     return o, dt, emu.reshape(Hh, R, Dd, J).transpose(-1, -2)
 
 
@@ -177,7 +177,7 @@ def main(argv=None):
     s.add_argument("--cases", nargs="+", default=["normal", "stress", "allmask"])
     s.add_argument("--seed", type=int, default=0)
     s.add_argument("--no-cte", action="store_true")
-    s.add_argument("--kw", default="{}", help="v2 kernel kwargs (JSON), e.g. '{\"pv\": \"stationary\"}'")
+    s.add_argument("--kw", default="{}", help="v2 kernel kwargs (JSON), e.g. '{\"norm\": \"dve\"}'")
     s.add_argument("--tol", type=float, default=0.02)
     s.add_argument("--out")
     lo = sub.add_parser("loose")
