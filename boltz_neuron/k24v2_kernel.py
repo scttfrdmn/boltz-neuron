@@ -70,9 +70,14 @@ def bias_on_dve(c, frac):
     return frac > 0 and int((c + 1) * frac) > int(c * frac)
 
 
+def _tile(n):
+    """PE tile size (32, 64 or 128) covering n rows / columns (nc_matmul tiling mode)."""
+    return 32 if n <= 32 else (64 if n <= 64 else PMAX)
+
+
 @nki.jit
 def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", bias_dve=0.75, group=2, s_bufs=None,
-                    p_bufs=3, o_bufs=2, lag=2, dge="none", onezero=False):
+                    p_bufs=3, o_bufs=2, lag=2, dge="none", onezero=False, rowtile=False):
     """softmax(scale * (q k^T + biasT[h]^T) - m) v per batch. See the module docstring.
 
     PV: P^T is the moving operand (<= 512 q columns), V' = [V | 1] stationary [keys, 33]; O'^T and the denominator
@@ -86,6 +91,9 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", b
     large-logit stress case), and P^T as the stationary operand (interleaved PSUM accumulation groups: UB).
     bias_dve: fraction of (key-tile group, q block) jobs whose bias is added by the Vector Engine while evicting
       the scores (fp32 SBUF, then ACT exp from SBUF) instead of the identity matmul: moves PE work to the DVE.
+    rowtile: process batches in pairs, the second one's [K | 1] / [Q | -m/scale] at SBUF partitions 64..96, and run
+      the two QK matmuls (contraction 33 <= 64 rows) in the PE's two 64-row tiles (nc_matmul tiling mode,
+      tile_position (0, 0) and (64, 0)), which may execute in parallel.
     """
     B, D, J = qT.shape
     H = biasT.shape[0]
@@ -106,45 +114,66 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", b
     nkt = len(ktiles)
     gmax = max(len(g) for g in groups)
     Da = D + 1
+    nqb = len(qblks)
+    pair = 2 if rowtile else 1                        # batches per q/k slot (rowtile: partition bases 0 and 64)
+    PB = 64 if rowtile else 0
+    assert Da <= 64 or not rowtile
 
     ident = nl.shared_identity_matrix(PMAX, dtype=nl.bfloat16)
-    nj = len(qblks) * len(groups)                     # jobs (q block x key-tile group) per batch
-    nq = 2 + (lag - 1) // nj                          # q/k/v slots: a prefetch never waits on the pipeline lag
+    nj = nqb * len(groups)                            # jobs (q block x key-tile group) per batch
+    lag = lag * pair
+    nq = 2 + (lag - 1) // (nj * pair)                 # q/k slots: a prefetch never waits on the pipeline lag
     heads = []
     for b in batches:
         if b // rows not in heads:
             heads.append(b // rows)
     nbias = min(2, len(heads))
+    qk_rows = PB + Da if rowtile else Da
     bias_sb = [nl.ndarray((PMAX, nkt, J), dtype=nl.bfloat16, buffer=nl.sbuf) for _ in range(nbias)]
-    q_sb = [nl.ndarray((Da, J), dtype=qT.dtype, buffer=nl.sbuf) for _ in range(nq)]
-    k_sb = [nl.ndarray((Da, J), dtype=kT.dtype, buffer=nl.sbuf) for _ in range(nq)]
-    v_sb = [nl.ndarray((PMAX, nkt, Da), dtype=v.dtype, buffer=nl.sbuf) for _ in range(nq)]
+    q_sb = [nl.ndarray((qk_rows, J), dtype=qT.dtype, buffer=nl.sbuf) for _ in range(nq)]
+    k_sb = [nl.ndarray((qk_rows, J), dtype=kT.dtype, buffer=nl.sbuf) for _ in range(nq)]
+    v_sb = [nl.ndarray((PMAX, nkt, Da), dtype=v.dtype, buffer=nl.sbuf) for _ in range(nq * pair)]
     s_ps = [nl.ndarray((PMAX, gmax, QBLK), dtype=nl.float32, buffer=nl.psum) for _ in range(s_bufs)]
-    p_sb = [nl.ndarray((PMAX, gmax, QBLK), dtype=nl.bfloat16, buffer=nl.sbuf) for _ in range(p_bufs)]
+    p_sb = [nl.ndarray((PMAX, gmax, QBLK), dtype=nl.bfloat16, buffer=nl.sbuf) for _ in range(p_bufs * pair)]
     sf_sb = ([nl.ndarray((PMAX, gmax, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(2)]
              if bias_dve > 0 else None)
     o_ps = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.psum) for _ in range(o_bufs)]
+    nob = 2 * pair
     if tp:
         nch = QBLK // PMAX
         ident32 = nl.shared_identity_matrix(PMAX, dtype=nl.float32)
         oe_sb = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
         t_ps = [nl.ndarray((PMAX, nch, Da), dtype=nl.float32, buffer=nl.psum) for _ in range(o_bufs)]
         r_sb = [nl.ndarray((PMAX, nch), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
-        o_sb = [nl.ndarray((PMAX, (J + PMAX - 1) // PMAX, D), dtype=qT.dtype, buffer=nl.sbuf) for _ in range(2)]
+        o_sb = [nl.ndarray((PMAX, (J + PMAX - 1) // PMAX, D), dtype=qT.dtype, buffer=nl.sbuf) for _ in range(nob)]
     else:
-        o_sb = [nl.ndarray((D, J), dtype=qT.dtype, buffer=nl.sbuf) for _ in range(2)]
+        o_sb = [nl.ndarray((D, J), dtype=qT.dtype, buffer=nl.sbuf) for _ in range(nob)]
         r_sb = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
         w_sb = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
         l_sb = [nl.ndarray((D, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
     # constant rows: K' = [K | 1] (row D), V' = [V | 1] (column D); the loads below never write them
     for s in range(nq):
-        nisa.memset(k_sb[s][D:Da, :], value=1.0)
+        for h in range(pair):
+            nisa.memset(k_sb[s][h * PB + D:h * PB + Da, :], value=1.0)
+    for s in range(nq * pair):
         nisa.memset(v_sb[s][:, :, D:Da], value=1.0)
 
-    jobs = [(bi, b, qi, gi) for bi, b in enumerate(batches) for qi in range(len(qblks)) for gi in range(len(groups))]
-    head_last_job = {}
+    def slot(bi):
+        """(q/k slot, partition base, v slot) of batch index bi."""
+        return (bi // pair) % nq, (bi % pair) * PB, bi % (nq * pair)
+
+    nb = len(batches)
+    if rowtile:     # pairs of batches, job by job: (b0, qi, gi), (b1, qi, gi), ... -> paired QK matmuls
+        jobs = [(bi, batches[bi], qi, gi) for p0 in range(0, nb, 2) for qi in range(nqb) for gi in range(len(groups))
+                for bi in range(p0, min(p0 + 2, nb))]
+        obi = {(bi, qi): ((bi // 2) * nqb + qi) * 2 + bi % 2 for bi in range(nb) for qi in range(nqb)}
+    else:
+        jobs = [(bi, b, qi, gi) for bi, b in enumerate(batches) for qi in range(nqb) for gi in range(len(groups))]
+        obi = {(bi, qi): bi * nqb + qi for bi in range(nb) for qi in range(nqb)}
+    head_last_job, last_job = {}, {}
     for c, (bi, b, qi, gi) in enumerate(jobs):
         head_last_job[heads.index(b // rows)] = c
+        last_job[bi] = c
     state = {"loaded": set(), "bias": set(), "pending": [], "ndve": 0}
 
     # Program order is the semantics (the compiler only overlaps what the dependencies allow), so a load into a
@@ -164,40 +193,52 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", b
             _dma(dst[:kn, t, :], biasT[heads[hi], k0:k0 + kn, :], dge)
 
     def load_qkv(bi):
-        if bi in state["loaded"] or bi >= len(batches):
+        if bi in state["loaded"] or bi >= nb:
             return
-        if bi >= nq:
-            flush_until((bi - nq + 1) * nj - 1)
+        if bi >= nq * pair:
+            flush_until(last_job[bi - nq * pair])
         state["loaded"].add(bi)
-        s, b = bi % nq, batches[bi]
-        _dma(q_sb[s][0:D, :], qT[b], dge)
-        _dma(q_sb[s][D:Da, :], negm[b], dge)
-        _dma(k_sb[s][0:D, :], kT[b], dge)
+        (s, pb, vs), b = slot(bi), batches[bi]
+        _dma(q_sb[s][pb:pb + D, :], qT[b], dge)
+        _dma(q_sb[s][pb + D:pb + Da, :], negm[b], dge)
+        _dma(k_sb[s][pb:pb + D, :], kT[b], dge)
         for t, (k0, kn) in enumerate(ktiles):
-            _dma(v_sb[s][:kn, t, 0:D], v[b, k0:k0 + kn, :], dge)
+            _dma(v_sb[vs][:kn, t, 0:D], v[b, k0:k0 + kn, :], dge)
 
-    def scores_and_exp(c):
-        bi, b, qi, gi = jobs[c]
-        s, bs = bi % nq, bias_sb[heads.index(b // rows) % nbias]
-        q0, qn = qblks[qi]
-        st, pt = s_ps[c % s_bufs], p_sb[c % p_bufs]
-        g = groups[gi]
+    def scores_and_exp(cs):
+        """Scores and exp of the jobs cs (one job, or a pair with the same q block and key tiles: rowtile)."""
+        js = []
+        for c in cs:
+            bi, b, qi, gi = jobs[c]
+            s, pb, _ = slot(bi)
+            js.append({"c": c, "s": s, "pb": pb, "bs": bias_sb[heads.index(b // rows) % nbias], "q": qblks[qi],
+                       "st": s_ps[c % s_bufs], "pt": p_sb[c % (p_bufs * pair)], "g": groups[gi],
+                       "dve": bias_on_dve(c, bias_dve)})
+        g = js[0]["g"]
         kn = ktiles[g[0]][1]
-        on_dve = bias_on_dve(c, bias_dve)
         for j, t in enumerate(g):
             k0 = ktiles[t][0]
-            if not on_dve:
-                nisa.nc_matmul(st[:kn, j, :qn], ident[:kn, :kn], bs[:kn, t, q0:q0 + qn], accumulate=False,
-                               is_stationary_onezero=onezero)
-            nisa.nc_matmul(st[:kn, j, :qn], k_sb[s][:, k0:k0 + kn], q_sb[s][:, q0:q0 + qn], accumulate=not on_dve)
-        src = st
-        if on_dve:
-            sf = sf_sb[state["ndve"] % 2]
-            state["ndve"] += 1
-            nisa.tensor_tensor(dst=sf[:kn, :len(g), :qn], data1=st[:kn, :len(g), :qn],
-                               data2=bs[:kn, g[0]:g[0] + len(g), q0:q0 + qn], op=nl.add)
-            src = sf
-        nisa.activation(dst=pt[:kn, :len(g), :qn], op=nl.exp, data=src[:kn, :len(g), :qn], scale=scale)
+            for x in js:
+                q0, qn = x["q"]
+                if not x["dve"]:
+                    nisa.nc_matmul(x["st"][:kn, j, :qn], ident[:kn, :kn], x["bs"][:kn, t, q0:q0 + qn],
+                                   accumulate=False, is_stationary_onezero=onezero)
+            for x in js:
+                q0, qn = x["q"]
+                s, pb = x["s"], x["pb"]
+                kw = {"tile_position": (pb, 0), "tile_size": (64, _tile(kn))} if rowtile else {}
+                nisa.nc_matmul(x["st"][:kn, j, :qn], k_sb[s][pb:pb + Da, k0:k0 + kn], q_sb[s][pb:pb + Da, q0:q0 + qn],
+                               accumulate=not x["dve"], **kw)
+        for x in js:
+            q0, qn = x["q"]
+            st, pt, src = x["st"], x["pt"], x["st"]
+            if x["dve"]:
+                sf = sf_sb[state["ndve"] % 2]
+                state["ndve"] += 1
+                nisa.tensor_tensor(dst=sf[:kn, :len(g), :qn], data1=st[:kn, :len(g), :qn],
+                                   data2=x["bs"][:kn, g[0]:g[0] + len(g), q0:q0 + qn], op=nl.add)
+                src = sf
+            nisa.activation(dst=pt[:kn, :len(g), :qn], op=nl.exp, data=src[:kn, :len(g), :qn], scale=scale)
 
     def normalise(bi, b, qi, ob):
         q0, qn = qblks[qi]
@@ -206,7 +247,7 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", b
             # O'^T [D + 1, q] -> SBUF (fp32) -> PE transposes (bit-exact, fp32) -> O' [q, D + 1] per 128-q chunk: the
             # denominator becomes a per-partition scalar, so 1 / l is a [128, chunks] reciprocal and the output is
             # q-major (the current kernel's o [B, J, D] layout).
-            oe, tps, r, os_ = oe_sb[ob], t_ps[ob], r_sb[ob], o_sb[bi % 2]
+            oe, tps, r, os_ = oe_sb[ob], t_ps[ob], r_sb[ob], o_sb[bi % nob]
             if evict == "act":
                 nisa.activation(dst=oe[:, :qn], op=nl.copy, data=op[:, :qn])
             else:
@@ -227,7 +268,7 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", b
                 cg = (q0 + c0) // PMAX
                 nisa.tensor_scalar(dst=os_[:n, cg, :], data=tps[:n, ci, 0:D], op0=nl.multiply,
                                    operand0=r[:n, ci:ci + 1])
-            if qi == len(qblks) - 1:
+            if qi == nqb - 1:
                 for cg in range((J + PMAX - 1) // PMAX):
                     n = min(PMAX, J - cg * PMAX)
                     _dma(out[b, cg * PMAX:cg * PMAX + n, :], os_[:n, cg, :], dge)
@@ -236,38 +277,44 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", b
         nisa.tensor_scalar(dst=r[D:Da, :qn], data=op[D:Da, :qn], op0=nl.maximum, operand0=L_FLOOR)
         nisa.reciprocal(dst=w[D:Da, :qn], data=r[D:Da, :qn])
         nisa.nc_stream_shuffle(src=w[D:Da, :qn], dst=lb[:, :qn], shuffle_mask=[0] * 32)
-        nisa.tensor_tensor(dst=o_sb[bi % 2][:, q0:q0 + qn], data1=op[0:D, :qn], data2=lb[:, :qn], op=nl.multiply)
-        if qi == len(qblks) - 1:
-            _dma(out[b], o_sb[bi % 2], dge)
+        nisa.tensor_tensor(dst=o_sb[bi % nob][:, q0:q0 + qn], data1=op[0:D, :qn], data2=lb[:, :qn], op=nl.multiply)
+        if qi == nqb - 1:
+            _dma(out[b], o_sb[bi % nob], dge)
 
     def pv_job(c):
         bi, b, qi, gi = jobs[c]
-        s = bi % nq
+        vs = slot(bi)[2]
         q0, qn = qblks[qi]
-        pt, ob = p_sb[c % p_bufs], (bi * len(qblks) + qi) % o_bufs
+        pt, ob = p_sb[c % (p_bufs * pair)], obi[(bi, qi)] % o_bufs
         op = o_ps[ob]
         for j, t in enumerate(groups[gi]):
             kn = ktiles[t][1]
-            nisa.nc_matmul(op[:, :qn], v_sb[s][:kn, t, :], pt[:kn, j, :qn], accumulate=(t > 0))
+            nisa.nc_matmul(op[:, :qn], v_sb[vs][:kn, t, :], pt[:kn, j, :qn], accumulate=(t > 0))
         if gi == len(groups) - 1:
             normalise(bi, b, qi, ob)
-            if qi == len(qblks) - 1:
-                load_qkv(bi + nq)                     # this batch's slot is free (in program order): prefetch
+            if qi == nqb - 1:
+                load_qkv(bi + nq * pair)              # this batch's slot is free (in program order): prefetch
                 hi = heads.index(b // rows)
                 if c == head_last_job[hi]:
                     load_bias(hi + nbias)
 
     for hi in range(nbias):
         load_bias(hi)
-    for bi in range(min(nq, len(batches))):
+    for bi in range(min(nq * pair, nb)):
         load_qkv(bi)
-    for c in range(len(jobs)):
-        bi, b, qi, gi = jobs[c]
-        load_bias(heads.index(b // rows))             # no-ops unless a prefetch could not be placed earlier
-        load_qkv(bi)
-        scores_and_exp(c)
-        state["pending"].append(c)
+    c = 0
+    while c < len(jobs):
+        cs = [c]
+        if rowtile and c + 1 < len(jobs) and jobs[c + 1][2:] == jobs[c][2:] and jobs[c + 1][0] != jobs[c][0]:
+            cs.append(c + 1)
+        for x in cs:
+            bi, b, qi, gi = jobs[x]
+            load_bias(heads.index(b // rows))         # no-ops unless a prefetch could not be placed earlier
+            load_qkv(bi)
+        scores_and_exp(cs)
+        state["pending"].extend(cs)
         while len(state["pending"]) > lag:
             pv_job(state["pending"].pop(0))
+        c += len(cs)
     flush_until(len(jobs))
     return out
