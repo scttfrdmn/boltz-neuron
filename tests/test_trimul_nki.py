@@ -60,17 +60,17 @@ def emulated_kernels(orig, calls):
         calls["trimul_epilogue"] = calls.get("trimul_epilogue", 0) + 1
         n = sq(xn)
         o3, xn4 = o.view(o.shape[0], n, n), xn.view(1, n, n, -1)
-        if res is None:
-            z = orig["_tm_epilogue"](o3, xn4, ln_w, ln_b, w_po, w_go)
-        else:
-            z = orig["_tm_epilogue_res"](o3, xn4, ln_w, ln_b, w_po, w_go, res.view(1, n, n, -1))
+        z = orig["_tm_epilogue"](o3, xn4, ln_w, ln_b, w_po, w_go)
+        if res is not None:   # as stock _tm_epilogue_res (whose _tm_epilogue is a global lookup)
+            z = res.view(1, n, n, -1) + z
         return z.reshape(n * n, -1)
 
     def mid(o, xn, ln_w, ln_b, w_po, w_go, res, mask, ln_w2, ln_b2, w_p2, w_g2, emit_xn=True):
         calls["trimul_mid"] = calls.get("trimul_mid", 0) + 1
         n = sq(xn)
-        z, xn2, a2, b2 = orig["_tm_mid"](o.view(o.shape[0], n, n), xn.view(1, n, n, -1), ln_w, ln_b, w_po, w_go,
-                                         res.view(1, n, n, -1), mask.view(1, n, n), ln_w2, ln_b2, w_p2, w_g2)
+        z = res.view(1, n, n, -1) + orig["_tm_epilogue"](o.view(o.shape[0], n, n), xn.view(1, n, n, -1), ln_w, ln_b,
+                                                         w_po, w_go)   # _tm_mid without its global lookups
+        xn2, a2, b2 = orig["_tm_prologue"](z, mask.view(1, n, n), ln_w2, ln_b2, w_p2, w_g2)
         return z.reshape(n * n, -1), xn2.reshape(n * n, -1), a2.reshape(a2.shape[0], -1), b2.reshape(b2.shape[0], -1)
 
     return {"trimul_prologue": pro, "trimul_epilogue": epi, "trimul_mid": mid}
@@ -152,16 +152,19 @@ def test_kernel_path_plumbing_bit_exact(n, clean, emulated):
     """Prologue, _tm_mid and epilogue_res through the kernel contract == the stock functions (bf16)."""
     g, z, mask = _inputs(n, torch.bfloat16)
     out_w, in_w = _tm_weights(g, torch.bfloat16), _tm_weights(g, torch.bfloat16)
-    stock = dict(clean)
+    stock = dict(clean)  # stock _tm_mid/_tm_epilogue_res resolve _tm_prologue/_tm_epilogue as globals: compose them
     xn, a, b = stock["_tm_prologue"](z, mask, *out_w[0])
-    nxn, na, nb = P._tm_prologue(z, mask, *out_w[0])
-    for r, x in zip((xn, a, b), (nxn, na, nb)):
-        assert r.shape == x.shape and r.dtype == x.dtype and torch.equal(r, x)
     o = torch.bmm(a, b.transpose(1, 2))
-    for r, x in zip(stock["_tm_mid"](o, xn, *out_w[1], z, mask, *in_w[0]), P._tm_mid(o, xn, *out_w[1], z, mask, *in_w[0])):
+    ref_epi = stock["_tm_epilogue"](o, xn, *out_w[1])
+    z2 = ref_res = z + ref_epi
+    ref_mid = (z2, *stock["_tm_prologue"](z2, mask, *in_w[0]))
+    emulated.clear()
+    for r, x in zip((xn, a, b), P._tm_prologue(z, mask, *out_w[0])):
+        assert r.shape == x.shape and r.dtype == x.dtype and torch.equal(r, x)
+    for r, x in zip(ref_mid, P._tm_mid(o, xn, *out_w[1], z, mask, *in_w[0])):
         assert r.shape == x.shape and torch.equal(r, x)
-    assert torch.equal(P._tm_epilogue(o, xn, *out_w[1]), stock["_tm_epilogue"](o, xn, *out_w[1]))
-    assert torch.equal(P._tm_epilogue_res(o, xn, *out_w[1], z), stock["_tm_epilogue_res"](o, xn, *out_w[1], z))
+    assert torch.equal(P._tm_epilogue(o, xn, *out_w[1]), ref_epi)
+    assert torch.equal(P._tm_epilogue_res(o, xn, *out_w[1], z), ref_res)
     assert emulated == {"trimul_prologue": 1, "trimul_mid": 1, "trimul_epilogue": 2}
 
 

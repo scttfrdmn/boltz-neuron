@@ -4,10 +4,11 @@ Imported only when `nki` is importable (the Neuron SDK); boltz_neuron.sp_trimul_
 math notes and the HBM-traffic numbers.
 
 Layouts (B = 1, C = c_z = 128, D = C, NN = N * N pairs, p = i * N + j):
-    x, xn, res, z      [NN, C]   channel-last ("pair-major": a 128-pair tile has one pair per partition)
+    x, xn, res, z      [NN, C]   channel-last; on chip "pair-major" [P, ns, C] tiles, one pair per partition and slot
     a, b, o            [D, NN]   channel-major (one channel per partition), i.e. the [D, N, N] bmm layout
-Work unit: a chunk of up to 512 consecutive pairs (one fp32 PSUM bank), split into 128-pair sub-tiles.
-Chunks are split evenly between the programs of an LNC=2 launch.
+Work unit: a chunk of up to 512 consecutive pairs (one fp32 PSUM bank) = ns <= 4 slots of 128 pairs; partition q,
+slot s holds pair p0 + q*ns + s, so pair-major DMAs move 1 KB contiguous per partition. Chunks are split evenly
+between the programs of an LNC=2 launch.
 """
 import nki
 import nki.isa as nisa
@@ -82,18 +83,27 @@ def _layer_norm_pm(src, ns, lw4, lb4):
 
 
 def _pm_view(t, p0, ns, C):
-    """[P, ns, C] access pattern of pairs p0 .. p0 + ns*P of an [NN, C] HBM tensor (sub-tile s, partition q <-> pair
-    p0 + s*P + q)."""
-    return t.ap(pattern=[[C, P], [P * C, ns], [1, C]], offset=p0 * C)
+    """[P, ns, C] access pattern of the pairs p0 .. p0 + ns*P of an [NN, C] HBM tensor: partition q, slot s <-> pair
+    p0 + q*ns + s, so each partition reads/writes one contiguous run of ns*C elements (1 KB for a full chunk)."""
+    return t.ap(pattern=[[ns * C, P], [C, ns], [1, C]], offset=p0 * C)
 
 
-def _to_channel_major(xn, ns, C):
-    """Pair-major bf16 [P, ns, C] -> channel-major bf16 SBUF [C, ns*P] (bit-exact PE transposes)."""
-    tp = nl.ndarray((C, ns * P), dtype=BF16, buffer=nl.psum)
+def _to_channel_major(xn, ns, C, natural):
+    """Pair-major bf16 [P, ns, C] -> channel-major bf16 SBUF [C, ns*P] (bit-exact PE transposes, one per slot).
+
+    natural=False: slot-major columns (column s*P + q <-> pair q*ns + s), enough where the columns of one slot are
+    used together (stationary operands of the epilogue). natural=True: columns in pair order (column q*ns + s),
+    for outputs written channel-major; the reorder is done by the PSUM -> SBUF copy's access patterns."""
+    f = ns * P
+    tp = nl.ndarray((C, f), dtype=BF16, buffer=nl.psum)
     for t in range(ns):
         nisa.nc_transpose(dst=tp[:, t * P:(t + 1) * P], data=xn[:, t, :])
-    xt = nl.ndarray((C, ns * P), dtype=BF16, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=xt, src=tp)
+    xt = nl.ndarray((C, f), dtype=BF16, buffer=nl.sbuf)
+    if natural and ns > 1:
+        nisa.tensor_copy(dst=xt.ap(pattern=[[f, C], [1, ns], [ns, P]], offset=0),
+                         src=tp.ap(pattern=[[f, C], [P, ns], [1, P]], offset=0))
+    else:
+        nisa.tensor_copy(dst=xt, src=tp)
     return xt
 
 
@@ -105,7 +115,7 @@ def _prologue_chunk(xn, p0, f, mask, wpT, wgT, a_out, b_out):
     result equals the stock (p * s) * m for every element."""
     ns = f // P
     C = xn.shape[2]
-    xt = _to_channel_major(xn, ns, C)
+    xt = _to_channel_major(xn, ns, C, natural=True)
     mb = nl.ndarray((P, f), dtype=mask.dtype, buffer=nl.sbuf)
     nisa.dma_copy(dst=mb, src=mask.ap(pattern=[[0, P], [1, f]], offset=p0))
     for h, out in ((0, a_out), (1, b_out)):
@@ -168,11 +178,11 @@ def _epilogue_chunk(o, p0, f, gate_xn, lwo4, lbo4, wpoT, wgoT, res_t):
     ot = nl.ndarray((D, f), dtype=o.dtype, buffer=nl.sbuf)
     nisa.dma_copy(dst=ot, src=o[:, p0:p0 + f])
     tpo = nl.ndarray((P, ns, D), dtype=o.dtype, buffer=nl.psum)        # o^T, pair-major (bit-exact)
-    for t in range(ns):
-        nisa.nc_transpose(dst=tpo[:, t, :], data=ot[:, t * P:(t + 1) * P])
+    for t in range(ns):                                                 # slot t: o columns q*ns + t
+        nisa.nc_transpose(dst=tpo[:, t, :], data=ot.ap(pattern=[[f, D], [ns, P]], offset=t) if ns > 1 else ot)
     on = _layer_norm_pm(tpo, ns, lwo4, lbo4)                            # LayerNorm over channels, bf16
-    onT = _to_channel_major(on, ns, D)
-    xnT = _to_channel_major(gate_xn, ns, C)
+    onT = _to_channel_major(on, ns, D, natural=False)
+    xnT = _to_channel_major(gate_xn, ns, C, natural=False)
     ppo = nl.ndarray((P, ns, C), dtype=FP32, buffer=nl.psum)            # [pair, c] = sum_d on[pair, d] Wpo[c, d]
     pgo = nl.ndarray((P, ns, C), dtype=FP32, buffer=nl.psum)            # [pair, c] = sum_k xn[pair, k] Wgo[c, k]
     for t in range(ns):
