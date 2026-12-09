@@ -32,7 +32,8 @@ import nki.language as nl
 PMAX = 128
 QBLK = 512          # q columns per matmul: one 2 KiB PSUM bank of fp32
 L_FLOOR = 2.0 ** -115   # denominator guard: a row with no unmasked key (l = 0) gives 0, not NaN
-L_SHIFT = 2.0 ** 28     # norm="pool": 2^28 * [2^-115, 2^69] = rsqrt's accurate range [2^-87, 2^97]
+L_SHIFT = 2.0 ** 28     # norm="act": 2^28 * [2^-115, 2^69] = the activation table's accurate range [2^-87, 2^97]
+ACT_FLOOR = 2.0 ** -87  # norm="act": reciprocal(2^28 l + 2^-87)
 _DGE = {"none": "none", "sw": "swdge", "hw": "hwdge"}
 
 
@@ -69,16 +70,18 @@ def bias_on_dve(c, frac):
 
 
 @nki.jit
-def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pool", bias_dve=0.0, group=2, s_bufs=3, p_bufs=3,
+def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="act", bias_dve=0.0, group=2, s_bufs=3, p_bufs=3,
                     o_bufs=2, lag=2, dge="none", onezero=False):
     """softmax(scale * (q k^T + biasT[h]^T) - m) v per batch. See the module docstring.
 
     PV: P^T is the moving operand (<= 512 q columns), V' = [V | 1] stationary [keys, 33]; O'^T and the denominator
     row come out of one PSUM bank as [D + 1, q]; output oT [B, D, J].
     norm: how 1 / l is formed from the denominator row (one partition, q on the free axis):
-      "pool" (default): Vector guard max(l, 2^-115) * 2^28 -> GpSimd rsqrt, square and one Newton step -> Vector
-              broadcast (nc_stream_shuffle) + multiply. Keeps the slow single-partition reciprocal off the DVE.
-      "dve":  nisa.reciprocal on the Vector Engine (~6 ns per q on one partition: DVE-bound at small J).
+      "act" (default): Scalar Engine reciprocal(2^28 l + 2^-87) from PSUM (~0.7 us per q block) -> Vector broadcast
+              (nc_stream_shuffle) + multiply (x 2^28). Keeps the slow single-partition reciprocal off the DVE.
+      "dve":  max(l, 2^-115) and nisa.reciprocal on the Vector Engine (exact; ~6 ns per q on one partition, so the
+              DVE binds at small J).
+      (GpSimd rsqrt^2 + Newton was tried: ~2.5 us per GpSimd op on one partition, 3x slower than "dve".)
     (P^T as the stationary operand with V' moving was tried: its per-128-q accumulators interleave within one PSUM
     bank, which the simulator flags as undefined accumulate behaviour, and it needs 4x the PV matmuls.)
     bias_dve: fraction of (key-tile group, q block) jobs whose bias is added by the Vector Engine while evicting
@@ -89,7 +92,7 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pool", bias_dve=0.0
     assert tuple(kT.shape) == (B, D, J) and tuple(v.shape) == (B, J, D), (kT.shape, v.shape)
     assert tuple(negm.shape) == (B, 1, J) and tuple(biasT.shape) == (H, J, J), (negm.shape, biasT.shape)
     assert D == 32, "K-24 v2: D must be 32 (denominator row at partition 32 for nc_stream_shuffle)"
-    assert norm in ("pool", "dve"), norm
+    assert norm in ("act", "dve"), norm
     out = nl.ndarray((B, D, J), dtype=qT.dtype, buffer=nl.shared_hbm)
 
     grid_ndim = nl.program_ndim()
@@ -122,6 +125,8 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pool", bias_dve=0.0
     r_sb = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
     w_sb = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
     l_sb = [nl.ndarray((D, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
+    floor_t = nl.ndarray((Da, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(floor_t, value=ACT_FLOOR)
     # constant rows: K' = [K | 1] (row D), V' = [V | 1] (column D); the loads below never write them
     for s in range(nq):
         nisa.memset(k_sb[s][D:Da, :], value=1.0)
@@ -194,20 +199,12 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pool", bias_dve=0.0
             nisa.nc_stream_shuffle(src=w[D:Da, :qn], dst=lb[:, :qn], shuffle_mask=[0] * 32)
             nisa.tensor_tensor(dst=o_sb[bi % 2][:, q0:q0 + qn], data1=op[0:D, :qn], data2=lb[:, :qn], op=nl.multiply)
         else:
-            # 1 / l on GpSimd (idle otherwise; the single-partition DVE reciprocal costs ~6 ns per q): r = 2^28 l lies
-            # in rsqrt's accurate range [2^-87, 2^97] for l in [L_FLOOR = 2^-115, 2^69]; y = rsqrt(r)^2 then one
-            # Newton step y (2 - r y) squares rsqrt's relative error; the 2^28 is folded into the final multiply.
-            nisa.tensor_scalar(dst=r[D:Da, :qn], data=op[D:Da, :qn], op0=nl.maximum, operand0=L_FLOOR,
-                               op1=nl.multiply, operand1=L_SHIFT)
-            nisa.activation(dst=w[D:Da, :qn], op=nl.rsqrt, data=r[D:Da, :qn], engine=nisa.gpsimd_engine)
-            nisa.tensor_tensor(dst=w[D:Da, :qn], data1=w[D:Da, :qn], data2=w[D:Da, :qn], op=nl.multiply,
-                               engine=nisa.gpsimd_engine)
-            nisa.tensor_tensor(dst=r[D:Da, :qn], data1=r[D:Da, :qn], data2=w[D:Da, :qn], op=nl.multiply,
-                               engine=nisa.gpsimd_engine)
-            nisa.tensor_scalar(dst=r[D:Da, :qn], data=r[D:Da, :qn], op0=nl.multiply, operand0=-1.0, op1=nl.add,
-                               operand1=2.0, engine=nisa.gpsimd_engine)
-            nisa.tensor_tensor(dst=w[D:Da, :qn], data1=w[D:Da, :qn], data2=r[D:Da, :qn], op=nl.multiply,
-                               engine=nisa.gpsimd_engine)
+            # 1 / l on the Scalar Engine, read straight from PSUM: reciprocal(2^28 l + 2^-87). 2^28 [2^-115, 2^69] is the
+            # activation table's accurate range [2^-87, 2^97]; the 2^-87 term keeps l = 0 (no unmasked key) finite and
+            # perturbs l by < 2^-15 relative unless l < 2^-100 (Cauchy-Schwarz gap > ~109: next to the underflow cliff).
+            # The 2^28 is folded into the final multiply.
+            nisa.activation(dst=w[D:Da, :qn], op=nl.reciprocal, data=op[D:Da, :qn], scale=L_SHIFT,
+                            bias=floor_t[D:Da, 0:1])
             nisa.nc_stream_shuffle(src=w[D:Da, :qn], dst=lb[:, :qn], shuffle_mask=[0] * 32)
             nisa.scalar_tensor_tensor(dst=o_sb[bi % 2][:, q0:q0 + qn], data=op[0:D, :qn], op0=nl.multiply,
                                       operand0=L_SHIFT, op1=nl.multiply, operand1=lb[:, :qn])
