@@ -27,6 +27,7 @@ padded row) gives exp(.) = 0 everywhere, a zero denominator and output 0 (the ke
 k24_tri_attn replaces padded rows by the uniform average of v outside the kernel, as for the current kernel.
 """
 import math
+import struct
 
 import torch
 
@@ -37,6 +38,13 @@ M_FLOOR = -3.0e4    # rows whose keys are all masked: m would be ~-1e9 and -m/sc
 SUPPORTED_D = (32,)
 SUPPORTED_H = (4,)  # Boltz-2 pairwise_num_heads; the kernel is generic in H, but only H = 4 is validated
 MAX_J = 2048        # SBUF: two resident [128, J/128, J] bf16 bias tiles + working set
+
+
+def bf16_round(x):
+    """x rounded to the nearest bfloat16 (ties to even), as a Python float (the kernel's own copy is identical)."""
+    b = struct.unpack("<I", struct.pack("<f", x))[0]
+    b = (b + 0x7FFF + ((b >> 16) & 1)) & 0xFFFF0000
+    return struct.unpack("<f", struct.pack("<I", b))[0]
 
 
 def supported(J, D, H, rows):
@@ -72,25 +80,28 @@ def stabiliser(q, k, bias, key_ok, scale, o_margin=O_MARGIN, detail=False):
 
 def kernel_inputs(q, k, v, bias, key_ok, scale):
     """Inputs of k24v2_attention from q, k, v [H, R, J, D] (head-major batch b = h * R + r) and bias [H, J, J] fp32
-    (key mask folded in). Returns qT, kT [B, D, J], v [B, J, D], negm [B, 1, J] (q dtype), biasT [H, J, J] bf16."""
+    (key mask folded in; bf16 values, as Boltz's bf16 triangle bias). Returns qT, kT [B, D, J], v [B, J, D], negm
+    [B, 1, J] (q dtype), biasT [H, J, J] bf16 (= bias^T, not divided by scale: the kernel multiplies by
+    bf16(1 / scale) in fp32)."""
     H, R, J, D = q.shape
     m = stabiliser(q, k, bias, key_ok, scale)
     negm = (-m / scale).to(q.dtype).reshape(H * R, 1, J)
     qT = q.transpose(-1, -2).reshape(H * R, D, J).contiguous()
     kT = k.transpose(-1, -2).reshape(H * R, D, J).contiguous()
-    biasT = (bias / scale).transpose(-1, -2).to(torch.bfloat16).contiguous()
+    biasT = bias.transpose(-1, -2).to(torch.bfloat16).contiguous()
     return qT, kT, v.reshape(H * R, J, D).contiguous(), negm.contiguous(), biasT
 
 
 def emulate(qT, kT, v, negm, biasT, scale=1.0, norm="pe", **kw):
-    """CPU stand-in for k24v2_attention with the kernel's arithmetic (fp32 PSUM, bf16 P, the stabiliser row in the
-    contraction, guarded denominator). Returns o [B, J, D] (norm="pe") or oT [B, D, J] (norm="dve"), q's dtype."""
+    """CPU stand-in for k24v2_attention with the kernel's arithmetic (fp32 PSUM, bias * bf16(1 / scale), bf16 P, the
+    stabiliser row in the contraction, guarded denominator). Returns o [B, J, D] (norm="pe") or oT [B, D, J]
+    (norm="dve"), q's dtype."""
     B, D, J = qT.shape
     H = biasT.shape[0]
     R = B // H
     f = torch.float32
     s = torch.einsum("bdk,bdq->bkq", kT.to(f), qT.to(f)) + negm.to(f)                       # [B, k, q]
-    s = s + biasT.to(f).repeat_interleave(R, 0)
+    s = s + biasT.to(f).repeat_interleave(R, 0) * bf16_round(1.0 / scale)
     p = torch.exp(scale * s).to(torch.bfloat16).to(f)
     num = torch.einsum("bkd,bkq->bdq", v.to(f), p)
     den = p.sum(1, keepdim=True).clamp(min=2.0 ** -115)

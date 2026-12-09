@@ -224,9 +224,9 @@ def _forward_fn_k24v2(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
                       D: int):
     """K-24 v2 graph (BOLTZ_NEURON_K24_IMPL=v2): the projections straight into the v2 kernel's layouts
     (q^T, k^T [nc, H, ic, D, J], v [nc, H, ic, J, D]), the stabiliser m (k24v2.stabiliser_from_norms, O(B J D)),
-    the bias transposed once per call (biasT [H, k, q] bf16), and the gate / output projection on the kernel's
-    output layout (V2_NORM=pe: o [nc, H, ic, J, D] as _forward_fn_v2; dve: O^T [nc, H, ic, D, J]). Same math as
-    _forward_fn; padded rows -> uniform average of v, as there."""
+    the bias transposed once per call (biasT [H, k, q] bf16, not divided by scale), and the gate / output projection
+    on the kernel's output layout (V2_NORM=pe: o [nc, H, ic, J, D] as _forward_fn_v2; dve: O^T [nc, H, ic, D, J]).
+    Same math as _forward_fn; padded rows -> uniform average of v, as there."""
     if not starting:
         x = x.transpose(-2, -3)
         mask = mask.transpose(-1, -2)
@@ -243,7 +243,7 @@ def _forward_fn_k24v2(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
     kbias = inf * (key_ok.float() - 1.0)                                 # key mask, folded into the bias
     scale = 1.0 / math.sqrt(D)
     bmax = (tri.float() + kbias[None, :, None]).amax(1).transpose(0, 1)  # [H, q]: max over keys of bias[h, q, :]
-    biasT = ((tri.permute(2, 1, 0).float() + kbias[None, :, None]) / scale).to(torch.bfloat16)   # [H, k, q]
+    biasT = (tri.permute(2, 1, 0).float() + kbias[None, :, None]).to(torch.bfloat16)  # [H, k, q], exact: tri is bf16
     qT = torch.einsum("cijk,hdk->chidj", xc, w_q.view(H, D, C))          # [nc, H, ic, D, J]
     kT = torch.einsum("cijk,hdk->chidj", xc, w_k.view(H, D, C))
     v = torch.einsum("cijk,hdk->chijd", xc, w_v.view(H, D, C))           # [nc, H, ic, J, D]

@@ -188,7 +188,17 @@ def test_emulated_kernel_matches_fp64(J, kind, norm):
     o = V.emulate(*V.kernel_inputs(q, k, v, bias, key_ok, scale), scale=scale, norm=norm)
     o = o.view(H, 2, J, D) if norm == "pe" else o.view(H, 2, D, J).transpose(-1, -2)
     ref = V.reference(q, k, v, bias, scale)
-    assert rel(o, ref) < 0.02 and torch.isfinite(o).all()
+    # the bias enters unrounded (bf16 bias x bf16(1/scale) in fp32): ~ the bf16 output rounding (0.0017), where
+    # rounding bias / scale to bf16 (the current kernel) gives 0.006-0.011 on these inputs
+    assert rel(o, ref) < 0.005 and torch.isfinite(o).all()
+
+
+def test_bf16_round():
+    assert V.bf16_round(math.sqrt(32)) == 5.65625 and V.bf16_round(1.0 + 2 ** -8) == 1.0      # ties to even
+    assert V.bf16_round(1.0 + 3 * 2 ** -9) == 1.0 + 2 ** -7 and V.bf16_round(-3.0) == -3.0
+    src = open(os.path.join(ROOT, "boltz_neuron", "k24v2_kernel.py")).read()
+    body = lambda s: s[s.index("def bf16_round"):].split('"""')[2].split("\n\n")[0]  # noqa: E731
+    assert body(src) == body(open(os.path.join(ROOT, "boltz_neuron", "k24v2.py")).read())   # kernel's copy
 
 
 def test_emulated_kernel_all_keys_masked_gives_zero():
