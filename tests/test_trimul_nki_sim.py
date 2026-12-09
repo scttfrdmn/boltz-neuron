@@ -113,12 +113,10 @@ def test_epilogue_and_mid(n):
 
 @pytest.fixture
 def simulated(monkeypatch):
-    """BOLTZ_NEURON_TRIMUL_NKI installed with the simulated kernels; the kernel path taken for CPU tensors."""
+    """Installs BOLTZ_NEURON_TRIMUL_NKI with the simulated kernels (call with the mid mode); kernel path for CPU."""
     T.uninstall()
     monkeypatch.setattr(T, "_DEVICE_TYPES", ("cpu",))
-    stock = {s: getattr(P, s) for s in T._SLOTS}
-    T.install(kernels={name: sim(name) for name in NAMES})
-    yield stock
+    yield lambda mid: T.install(kernels={name: sim(name) for name in NAMES}, mid=mid)
     T.uninstall()
 
 
@@ -130,9 +128,10 @@ def _pair_chain(z, mask, out_w, in_w):
     return P._tm_epilogue_res(o2, xn2, *in_w[1], z2)
 
 
-@pytest.mark.parametrize("n", (32, 64))
-def test_pair_chain_through_patches(n, simulated):
+@pytest.mark.parametrize("n, mid", ((32, "split"), (64, "split"), (32, "fused")))
+def test_pair_chain_through_patches(n, mid, simulated):
     """trimul_out + trimul_in (prologue, bmm, _tm_mid, bmm, epilogue_res) through the installed graph functions."""
+    simulated(mid)
     g, z, mask = _inputs(n, seed=7)
     out_w, in_w = _weights(g), _weights(g)
     out = _pair_chain(z, mask, out_w, in_w)
@@ -143,4 +142,4 @@ def test_pair_chain_through_patches(n, simulated):
     # kernel chain and the stock chain differ by bf16 rounding noise (measured rel 1.8e-3, ~16% of elements at
     # N = 32/64), well below their common error against fp32 (4.7e-3), which must stay the same.
     stock32 = float((ref.float() - ref32).norm() / ref32.norm())
-    check(f"pair chain N={n} z", out, ref, ref32, max_rel=0.5 * stock32, max_frac=0.3, max_ulps=4)
+    check(f"pair chain N={n} mid={mid} z", out, ref, ref32, max_rel=0.5 * stock32, max_frac=0.3, max_ulps=4)

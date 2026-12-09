@@ -147,9 +147,20 @@ def test_flag_on_cpu_tensors_unchanged(clean, monkeypatch):
     assert torch.equal(_pair_chain(z, mask, out_w, in_w), ref)
 
 
+def _calls(mid, pro, epi, n_mid):
+    """Kernel calls expected for `pro` prologues, `epi` epilogues and `n_mid` _tm_mid calls in the given mid mode."""
+    out = ({"trimul_prologue": pro, "trimul_epilogue": epi, "trimul_mid": n_mid} if mid == "fused" else
+           {"trimul_prologue": pro + n_mid, "trimul_epilogue": epi + n_mid})
+    return {k: v for k, v in out.items() if v}
+
+
+@pytest.mark.parametrize("mid", T.MID_MODES)
 @pytest.mark.parametrize("n", (32, 48, 64))
-def test_kernel_path_plumbing_bit_exact(n, clean, emulated):
+def test_kernel_path_plumbing_bit_exact(n, mid, clean, monkeypatch):
     """Prologue, _tm_mid and epilogue_res through the kernel contract == the stock functions (bf16)."""
+    emulated = {}
+    monkeypatch.setattr(T, "_DEVICE_TYPES", ("cpu",))
+    T.install(kernels=emulated_kernels(dict(clean), emulated), mid=mid)
     g, z, mask = _inputs(n, torch.bfloat16)
     out_w, in_w = _tm_weights(g, torch.bfloat16), _tm_weights(g, torch.bfloat16)
     stock = dict(clean)  # stock _tm_mid/_tm_epilogue_res resolve _tm_prologue/_tm_epilogue as globals: compose them
@@ -165,18 +176,37 @@ def test_kernel_path_plumbing_bit_exact(n, clean, emulated):
         assert r.shape == x.shape and torch.equal(r, x)
     assert torch.equal(P._tm_epilogue(o, xn, *out_w[1]), ref_epi)
     assert torch.equal(P._tm_epilogue_res(o, xn, *out_w[1], z), ref_res)
-    assert emulated == {"trimul_prologue": 1, "trimul_mid": 1, "trimul_epilogue": 2}
+    assert emulated == _calls(mid, pro=1, epi=2, n_mid=1)
 
 
-def test_pair_chain_via_kernels_bit_exact(clean, monkeypatch):
+@pytest.mark.parametrize("mid", T.MID_MODES)
+def test_pair_chain_via_kernels_bit_exact(mid, clean, monkeypatch):
     g, z, mask = _inputs(64, torch.bfloat16)
     out_w, in_w = _tm_weights(g, torch.bfloat16), _tm_weights(g, torch.bfloat16)
     ref = _pair_chain(z, mask, out_w, in_w)
     calls = {}
     monkeypatch.setattr(T, "_DEVICE_TYPES", ("cpu",))
-    T.install(kernels=emulated_kernels(dict(clean), calls))
+    T.install(kernels=emulated_kernels(dict(clean), calls), mid=mid)
     assert torch.equal(_pair_chain(z, mask, out_w, in_w), ref)
-    assert calls == {"trimul_prologue": 1, "trimul_mid": 1, "trimul_epilogue": 1}
+    assert calls == _calls(mid, pro=1, epi=1, n_mid=1)
+
+
+@pytest.mark.parametrize("value, mid", (("1", "split"), ("split", "split"), ("fused", "fused"), ("FUSED", "fused")))
+def test_flag_value_selects_mid_mode(value, mid, clean, monkeypatch):
+    calls = {}
+    monkeypatch.setattr(T, "_nki_kernels", lambda lnc: emulated_kernels(dict(clean), calls))
+    monkeypatch.setattr(T, "_DEVICE_TYPES", ("cpu",))
+    monkeypatch.setenv(FLAG, value)
+    installed = {"patches": []}
+    assert sp_tuning.apply(installed, "sampler-inner") == [FLAG]
+    assert f"_tm_mid {mid};" in installed["patches"][0]
+    g, z, mask = _inputs(32, torch.bfloat16)
+    out_w, in_w = _tm_weights(g, torch.bfloat16), _tm_weights(g, torch.bfloat16)
+    xn, a, b = P._tm_prologue(z, mask, *out_w[0])
+    P._tm_mid(torch.bmm(a, b.transpose(1, 2)), xn, *out_w[1], z, mask, *in_w[0])
+    assert calls == _calls(mid, pro=1, epi=0, n_mid=1)
+    with pytest.raises(ValueError):
+        T.make_slots(dict(clean), mid="other")
 
 
 def test_unsupported_falls_back(clean, emulated):

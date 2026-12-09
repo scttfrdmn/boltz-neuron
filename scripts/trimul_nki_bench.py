@@ -12,7 +12,7 @@ Phases:
 
   python scripts/trimul_nki_bench.py --phase kernels --n 416 960
   python scripts/trimul_nki_bench.py --phase graphs --n 416 960
-  python scripts/trimul_nki_bench.py --phase bench --n 416 960 --out trimul_nki.jsonl
+  python scripts/trimul_nki_bench.py --phase bench --n 416 960 --modes stock nki nki_fused --out trimul_nki.jsonl
   python scripts/trimul_nki_bench.py --phase bench --n 64 --device cpu --no-preamble --graphs pro mid epires
                                       # off device: the error plumbing (CPU bf16 stock chain vs fp32: ~5e-3)
 Environment as the port's trn2 runs: NEURON_PLATFORM_TARGET_OVERRIDE=trn2 NEURON_LOGICAL_NC_CONFIG=2 (off device also
@@ -35,6 +35,7 @@ if REPO not in sys.path:
 PREFIX = "TRIMULNKI "
 C = 128
 GRAPHS = ("pro", "mid", "epires", "epi", "tailpro")
+MODES = ("stock", "nki", "nki_fused")
 CKPT = os.path.expanduser("~/.boltz/boltz2_conf.ckpt")
 
 
@@ -173,8 +174,8 @@ def worker(a):
     import boltz_neuron.patches as P0
     P = sys.modules.get("patches", P0)          # the copy the preamble applied (top-level `patches`), if any
     from boltz_neuron import sp_trimul_nki as T
-    if a.mode == "nki":
-        T.install()
+    if a.mode != "stock":
+        T.install(mid="fused" if a.mode == "nki_fused" else "split")
     dev = torch.device(a.device)
     sync = _sync(torch) if a.phase == "bench" and a.device != "cpu" else (lambda: None)
     lay32, wsrc = _weights(torch, a.layer, a.seed)
@@ -221,7 +222,7 @@ def worker(a):
                 except Exception as e:
                     row["error"] = f"{type(e).__name__}: {e}"[:2000]
                 emit(row, a.out)
-    if a.mode == "nki":
+    if a.mode != "stock":
         T.uninstall()
 
 
@@ -272,7 +273,9 @@ def main():
     ap.add_argument("--phase", choices=("kernels", "graphs", "bench"), required=True)
     ap.add_argument("--n", type=int, nargs="+", default=[416, 960])
     ap.add_argument("--graphs", nargs="+", default=list(GRAPHS), choices=GRAPHS)
-    ap.add_argument("--modes", nargs="+", default=["stock", "nki"], choices=("stock", "nki"))
+    ap.add_argument("--modes", nargs="+", default=["stock", "nki"], choices=MODES,
+                    help="nki: _tm_mid as epilogue(res) + prologue kernels (BOLTZ_NEURON_TRIMUL_NKI=1); "
+                         "nki_fused: as the one-kernel trimul_mid (=fused)")
     ap.add_argument("--pad", type=int, default=11, help="masked (padding) tokens at the end, as a padded target")
     ap.add_argument("--layer", type=int, default=0, help="trunk layer whose weights are used (checkpoint)")
     ap.add_argument("--reps", type=int, default=20)

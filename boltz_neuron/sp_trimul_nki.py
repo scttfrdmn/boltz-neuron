@@ -14,8 +14,9 @@ channel-major copies) through HBM. With this flag the glue runs in NKI kernels (
 * epilogue  (`_tm_epilogue`, `_tm_epilogue_res`): o read once (channel-major), PE transposes to pair-major,
   LayerNorm over channels, transposes back, output projection and gate projection on the PE with pair-major
   outputs, x sigmoid, + residual, z written once channel-last.
-* mid       (`_tm_mid`): the epilogue + residual and the next prologue in one kernel; the z tile stays in SBUF
-  between them (z is written once and not read back).
+* `_tm_mid` (epilogue + residual + next prologue): by default the two kernels above in the one graph (z goes
+  through HBM between them); BOLTZ_NEURON_TRIMUL_NKI=fused runs it as one kernel, trimul_mid, with the z tile kept
+  in SBUF (z written once and not read back; 13% less HBM traffic, but it pipelines worse, see below).
 
 Same math as the port's graphs, including the precision points: LayerNorm in fp32 with one bf16 rounding
 (torch-neuronx decomposes a bf16 native_layer_norm into an fp32 one plus a cast), bf16 x bf16 matmuls with fp32
@@ -24,31 +25,53 @@ mask is applied when the p projection is rounded (bf16(p * m) == bf16(p) * m), s
 (p * s) * m elementwise. Differences against the CPU bf16 graph functions come only from fp32 summation order
 (LayerNorm statistics, 128-deep dot products), i.e. single bf16 ulps in a small fraction of elements.
 
-Simulator (nki.simulate, LNC=2, real trn2 target, random weights, 3 padded tokens; tests/test_trimul_nki_sim.py):
-    N    output   max-abs vs bf16 stock   rel-L2 vs bf16 stock   mismatched elements   rel-L2 vs fp32 (stock's)
-    32   xn/a/b   1.6e-2 / 7.8e-3 / 1.6e-2  4.2e-5 / 1.0e-4 / 1.6e-4   5 / 54 / 64 of 131k   1.7e-3 / 3.4e-3 / 3.4e-3 (same)
-    64   xn/a/b   3.9e-3 / 7.8e-3 / 7.8e-3  6.8e-6 / 4.0e-5 / 3.6e-5   11 / 70 / 71 of 524k  1.7e-3 / 3.4e-3 / 3.4e-3 (same)
-    128  xn/a/b   7.8e-3 / 7.8e-3 / 1.6e-2  1.0e-5 / 4.4e-5 / 4.3e-5   41 / 328 / 355 of 2.1M  1.7e-3 / 3.4e-3 / 3.4e-3 (same)
-    epilogue_res z: N = 32 0 mismatches; 64 22 of 524k (rel 2.8e-5); 128 80 of 2.1M (rel 2.8e-5); rel vs fp32 = stock's
-    mid z/xn2/a2/b2: N = 128 rel 2.8e-5 / 4.0e-5 / 1.1e-4 / 9.7e-5 vs bf16 stock; vs fp32 equal to stock's
-(max-abs values are one bf16 ulp of the largest |values|; the kernels' error against fp32 equals the stock bf16
-graph's to 3 digits.)
+Simulator (nki.simulate, LNC=2, trn2 target, random weights, 3 padded tokens; tests/test_trimul_nki_sim.py), against
+the CPU bf16 stock function (mismatched = fraction of elements that differ):
+    N    output   max-abs                   rel-L2                     mismatched
+    32   xn/a/b   1.6e-2 / 7.8e-3 / 1.6e-2  4.2e-5 / 1.0e-4 / 1.6e-4  3.8e-5 / 4.1e-4 / 4.9e-4
+    48   xn/a/b   9.8e-4 / 3.9e-3 / 7.8e-3  1.8e-6 / 2.5e-5 / 3.8e-5  1.0e-5 / 8.5e-5 / 7.8e-5
+    64   xn/a/b   3.9e-3 / 7.8e-3 / 7.8e-3  6.8e-6 / 4.0e-5 / 3.6e-5  2.1e-5 / 1.3e-4 / 1.4e-4
+    128  xn/a/b   7.8e-3 / 7.8e-3 / 1.6e-2  1.0e-5 / 4.4e-5 / 4.3e-5  2.0e-5 / 1.6e-4 / 1.7e-4
+    rel-L2 against the same function in fp32: xn 1.66e-3, a/b 3.39e-3 - 3.41e-3, equal to the stock bf16's to 3-4
+    digits at every N (N = 32 a: 3.403e-3 vs stock 3.402e-3)
+    epilogue_res z, N = 32 / 48 / 64 / 128: rel-L2 0 / 2.6e-5 / 2.9e-5 / 2.8e-5, mismatched 0 / 1.4e-5 / 4.2e-5 / 3.8e-5
+    epilogue (no residual), N = 32 / 48 / 64 / 128: rel-L2 2.1e-6 / 1.0e-5 / 4.3e-5 / 3.8e-5; vs fp32 = stock's
+    trimul_mid z / xn2 / a2 / b2, N = 128: rel-L2 2.8e-5 / 4.0e-5 / 1.1e-4 / 9.7e-5; vs fp32 = stock's (3 digits)
+    pair chain (prologue, bmm, _tm_mid, bmm, epilogue_res through the installed functions, split and fused mid):
+    N = 32 / 64 rel-L2 1.8e-3 / 1.8e-3 vs the bf16 stock chain (bf16 noise re-rounded through two bmm + LayerNorm);
+    vs fp32 4.734e-3 / 4.869e-3, stock 4.735e-3 / 4.871e-3.
+(max-abs is one or two bf16 ulps of the largest |values|.)
 
-Compile (neuronx-cc 2.29 via nki 0.8, trn2, LNC=2, no device; scripts/trimul_nki_check.py):
-    prologue N = 416: 11 s, NEFF 0.67 MB;  N = 960: 48 s, NEFF 2.97 MB  (+ epilogue / mid: see the module notes on
-    tutorial #80)
+Compile for trn2, LNC=2, no device (neuronx-cc 2.29 via nki 0.8, SDK 2.34; scripts/trimul_nki_bench.py):
+    standalone kernels (NKI trace + neuronx-cc, NEFF):
+        trimul_prologue        N = 416: 3.4 + 6.3 s, 0.66 MB     N = 960: 22.3 + 34.9 s, 2.95 MB
+        trimul_epilogue(res)   N = 416: 4.4 + 4.7 s, 0.71 MB     N = 960: 24.5 + 21.9 s, 3.22 MB
+        trimul_mid             N = 416: 7.6 + 10.3 s, 1.24 MB    N = 960: 40.2 + 36.2 s, 6.03 MB
+    the five graphs (_tm_prologue, _tm_mid, _tm_epilogue_res, _tm_epilogue, _tail_plus_pro) through
+    torch.compile(backend="neuron") in compile-only mode, one process (all 5 NEFFs built):
+        stock        N = 416: 28 s, NEFFs 0.49-1.90 MB     N = 960: 134 s, NEFFs 1.81-8.10 MB
+        nki (split)  N = 416: 44 s, NEFFs 0.67-2.32 MB     N = 960: 142 s, NEFFs 3.00-7.99 MB
+        nki fused    N = 416: 43 s, NEFFs 0.67-2.32 MB     N = 960: 162 s, NEFFs 3.00-7.99 MB
 
 HBM traffic per call at N = 960 (NN = 921,600 pairs, bf16, c = 128; 236 MB per [NN, 128] tensor):
     prologue: x in, xn + a + b out                           = 0.94 GB
     epilogue_res: o + xn + res in, z out                     = 0.94 GB
-    mid: o + xn + res in, z + xn2 + a2 + b2 out              = 1.65 GB   (vs 1.89 GB for epilogue_res + prologue)
+    _tm_mid: split 1.89 GB; fused (o + xn + res in, z + xn2 + a2 + b2 out) 1.65 GB
     _tail_plus_pro: its torch part plus the prologue's 0.94 GB
-At ~0.7 TB/s per logical core these are ~1.4 ms (prologue / epilogue) and ~2.4 ms (mid), against 19.2 ms
-(#4, likely `_tm_mid`) and 23.6 ms (#3, likely `_tail_plus_pro`) measured per call.
+At ~0.7 TB/s per logical core that is ~1.3 ms per kernel (split `_tm_mid` 2.7 ms, fused 2.4 ms) against 19.2 ms (#4,
+likely `_tm_mid`) and 23.6 ms (#3, likely `_tail_plus_pro`) measured per call. The kernels will not reach that floor: in
+walrus' perf_sim model (k24_offline_engines from sp-k24-static, per its notes 1.5-2.1x optimistic), N = 416, one core
+of the LNC=2 pair, prologue 808 us, epilogue_res 658 us, fused trimul_mid 2274 us; Vector and Scalar are both
+~90% busy (per 512-pair chunk ~13 full-tile elementwise passes: LayerNorm statistics and affine, PSUM evacuations,
+mask, sigmoid, gate product), DMA queues ~40%. The fused mid kernel is slower than the two kernels in sequence
+(PSUM/SBUF pressure, PE and DMA wait on buffer reuse), hence split by default. Assigning the SBUF-only products to
+GpSimd (idle) made it worse in the model (Pool ~5-10x slower per bf16 tile op: prologue 2119 us). Extrapolated by
+pair count (x5.3) to N = 960: prologue ~4.3 ms, split `_tm_mid` ~7.8 ms in the model (~3x the HBM floor), before
+its optimism.
 
-Not yet validated on a device. Remaining for a trn2 window: time per call at N = 416 / 960 against the graphs above
-(device profile), module error against fp32 on real weights (as K-28), and the calibrated/3 accuracy gate on the
-20 targets.
+Not yet validated on a device. Remaining for a trn2 window: time per call at N = 416 / 960 against the stock graphs
+(bench phase, device profile of graphs #3 and #4), split vs fused `_tm_mid`, module error against fp32 on real
+weights (as K-28), and the calibrated/3 accuracy gate on the 20 targets.
 
 Dispatch: the replaced graph functions run the kernels only for neuron tensors with B = 1, bf16 inputs and
 weights, c = D = 128 and N*N a multiple of 128; anything else (CPU tensors, fp32, other shapes) runs the function
@@ -94,6 +117,7 @@ def supported(x, *tensors, device_types=("neuron",)):
 
 
 _DEVICE_TYPES = ("neuron",)   # tests set ("cpu",) together with an emulated KERNELS
+MID_MODES = ("split", "fused")
 
 
 def _ok(x, *tensors):
@@ -109,8 +133,11 @@ def _cm(t, x):
     return t.view(t.shape[0], x.shape[1], x.shape[2])
 
 
-def make_slots(orig):
-    """NKI versions of the four graph functions; `orig` maps slot name -> the function they replace (fallback)."""
+def make_slots(orig, mid="split"):
+    """NKI versions of the four graph functions; `orig` maps slot name -> the function they replace (fallback).
+    mid: "split" (`_tm_mid` = epilogue(res) kernel + prologue kernel) or "fused" (the one-kernel trimul_mid)."""
+    if mid not in MID_MODES:
+        raise ValueError(f"mid={mid!r}: one of {MID_MODES}")
 
     def tm_prologue(x, mask, ln_w, ln_b, w_p, w_g):
         if not (_ok(x, mask, ln_w, ln_b, w_p, w_g) and w_p.shape[0] == 2 * C_SUPPORTED and mask.numel() == x.shape[1] * x.shape[2]):
@@ -139,9 +166,13 @@ def make_slots(orig):
         if not (_epi_ok(o_cm, xn, ln_w, ln_b, w_po, w_go, res, mask, ln_w2, ln_b2, w_p2, w_g2)
                 and res.shape == xn.shape and w_p2.shape[0] == 2 * C_SUPPORTED and mask.numel() == xn.shape[1] * xn.shape[2]):
             return orig["_tm_mid"](o_cm, xn, ln_w, ln_b, w_po, w_go, res, mask, ln_w2, ln_b2, w_p2, w_g2)
-        z, xn2, a2, b2 = KERNELS["trimul_mid"](o_cm.reshape(o_cm.shape[0], -1).contiguous(), _pairs(xn), ln_w, ln_b,
-                                               w_po, w_go, _pairs(res), mask.reshape(-1).contiguous(), ln_w2, ln_b2,
-                                               w_p2, w_g2)
+        o2, m2 = o_cm.reshape(o_cm.shape[0], -1).contiguous(), mask.reshape(-1).contiguous()
+        if mid == "fused":
+            z, xn2, a2, b2 = KERNELS["trimul_mid"](o2, _pairs(xn), ln_w, ln_b, w_po, w_go, _pairs(res), m2, ln_w2,
+                                                   ln_b2, w_p2, w_g2)
+        else:   # two kernels in the one graph: z goes through HBM once more (236 MB at N = 960), pipelines better
+            z = KERNELS["trimul_epilogue"](o2, _pairs(xn), ln_w, ln_b, w_po, w_go, res=_pairs(res))
+            xn2, a2, b2 = KERNELS["trimul_prologue"](z, m2, ln_w2, ln_b2, w_p2, w_g2)
         return z.view(xn.shape), xn2.view(xn.shape), _cm(a2, xn), _cm(b2, xn)
 
     return {"_tm_prologue": tm_prologue, "_tm_epilogue": tm_epilogue, "_tm_epilogue_res": tm_epilogue_res,
@@ -160,9 +191,12 @@ def _patch_modules():
     return mods
 
 
-def install(kernels=None):
+def install(kernels=None, mid="split"):
     """Replace the four trimul graph functions in every loaded patches copy; return how many copies were patched.
-    `kernels`: name -> callable (default: the NKI kernels at this process's LNC; ImportError without the SDK)."""
+    `kernels`: name -> callable (default: the NKI kernels at this process's LNC; ImportError without the SDK).
+    `mid`: how `_tm_mid` runs (make_slots)."""
+    if mid not in MID_MODES:
+        raise ValueError(f"mid={mid!r}: one of {MID_MODES}")
     if kernels is None:
         kernels = _nki_kernels(int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2") or "2"))
     KERNELS.clear()
@@ -172,7 +206,7 @@ def install(kernels=None):
         if getattr(mod, _ORIG, None) is None:
             orig = {s: getattr(mod, s) for s in _SLOTS}
             setattr(mod, _ORIG, orig)
-            for s, fn in make_slots(orig).items():
+            for s, fn in make_slots(orig, mid).items():
                 setattr(mod, s, fn)
             for c in _CACHES:
                 getattr(mod, c, {}).clear()
@@ -196,9 +230,12 @@ def uninstall():
 
 # Same hook as BOLTZ_NEURON_TRIMUL_LAYOUT ("sampler-inner", first in apply_patches, trimul patches in place); order 1
 # so that with both flags this wraps the bmm-layout prologue (its fallback for unsupported calls).
+# Value: "fused" runs `_tm_mid` as the one-kernel trimul_mid; any other "on" value (1, split, ...) as two kernels.
 @register("BOLTZ_NEURON_TRIMUL_NKI", "sampler-inner",
           "split trimul glue (prologue, epilogue, _tm_mid) as NKI kernels: one HBM read/write per tensor", order=1)
-def _install(_value: str) -> str:
-    n = install()
-    return (f"split trimul prologue/epilogue/_tm_mid -> NKI kernels (LNC={os.environ.get('NEURON_LOGICAL_NC_CONFIG', '2')}; "
-            f"neuron bf16 c=128 only, else the previous path; {n} patches module(s))")
+def _install(value: str) -> str:
+    mid = "fused" if value.strip().lower() == "fused" else "split"
+    n = install(mid=mid)
+    return (f"split trimul prologue/epilogue/_tm_mid -> NKI kernels (_tm_mid {mid}; "
+            f"LNC={os.environ.get('NEURON_LOGICAL_NC_CONFIG', '2')}; neuron bf16 c=128 only, else the previous path; "
+            f"{n} patches module(s))")
