@@ -7,8 +7,10 @@ b = h * rows + i; bias_heads = H) and per key tile kt (<= 128 keys, on partition
                + [K | 1]^T @ [Q | -m/scale]^T              PE, accumulate=True: contraction D + 1 = 33 rows
     P^T[k, q]  = exp(scale * S^T[k, q])                    ACT, PSUM -> SBUF bf16, already in the layout PV needs
     O'^T[:, q] += [V | 1]^T @ P^T                          PE, V' = [V | 1] stationary [keys, 33], P^T moving (<= 512 q)
-    O^T[d, q]  = O'^T[d, q] / max(O'^T[D, q], 2^-115)       DVE: row D of O'^T is the softmax denominator; it is
-                                                           broadcast to partitions 0..D-1 with nc_stream_shuffle
+    norm="pe" (default): O'^T [33, q] -> fp32 SBUF (ACT) -> 4 fp32 PE transposes per 512 q (bit-exact on v3) ->
+               O' [q, 33]; o[q, :] = O'[q, :D] * 1 / max(O'[q, D], 2^-115)   DVE, per-partition scalar; o [B, J, D]
+    norm="dve": O^T[d, q] = O'^T[d, q] / max(O'^T[D, q], 2^-115)   DVE on the one-partition denominator row,
+               broadcast to partitions 0..D-1 with nc_stream_shuffle; oT [B, D, J]
 
 so there is no row max (the per-q stabiliser m enters through the extra contraction row; the caller guarantees
 m >= max_k(scale * q.k + bias) - 40, see k24v2.stabiliser), no partition reduction and no transpose of P.
@@ -23,7 +25,8 @@ NeuronCore-v3 rules relied on (nki 0.8 nisa.nc_matmul docstring):
     (start 0/32/64/96), so the denominator row at partition D = 32 broadcasts to partitions 0..31 in one instruction.
 
 Inputs (DRAM): qT, kT [B, D, J] (bf16), v [B, J, D], negm [B, 1, J] (= -m / scale, same dtype as q),
-biasT [H, J, J] bf16 (= (bias / scale)^T: biasT[h, k, q], key mask folded in). Output oT [B, D, J] (q dtype).
+biasT [H, J, J] bf16 (= (bias / scale)^T: biasT[h, k, q], key mask folded in). Output (q dtype): o [B, J, D]
+(norm="pe", the current kernel's layout) or oT [B, D, J] (norm="dve").
 """
 import nki
 import nki.isa as nisa
@@ -73,13 +76,14 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", b
     """softmax(scale * (q k^T + biasT[h]^T) - m) v per batch. See the module docstring.
 
     PV: P^T is the moving operand (<= 512 q columns), V' = [V | 1] stationary [keys, 33]; O'^T and the denominator
-    row come out of one PSUM bank as [D + 1, q]; output oT [B, D, J].
-    Normalisation: 1 / max(l, 2^-115) by nisa.reciprocal on the Vector Engine (fp32, exact) on the one-partition
-    denominator row, broadcast to D partitions (nc_stream_shuffle), one multiply. The reciprocal costs ~6 ns per q
-    (single partition), so the DVE binds at small J (416); at J = 960 the kernel is PE-bound. Tried and dropped:
-    GpSimd rsqrt^2 + Newton (~2.5 us per GpSimd op on one partition, 3x slower), the Scalar Engine's reciprocal
-    (accurate only on [2^-42, 2^42), narrower than l's range) and exp(-ln l) on ACT (wrong on the simulator's
-    large-logit stress case).
+    row come out of one PSUM bank as [D + 1, q].
+    norm="pe" (default): O'^T is evicted to fp32 SBUF (ACT, or DVE with evict="dve") and turned q-major by fp32 PE
+      transposes, so 1 / max(l, 2^-115) is a [128, chunks] DVE reciprocal (exact) and the output is o [B, J, D].
+    norm="dve": the reciprocal runs on the one-partition denominator row (~6 ns per q: binds the DVE at J = 416),
+      broadcast to D partitions (nc_stream_shuffle), one multiply; output oT [B, D, J].
+    Tried and dropped: GpSimd rsqrt^2 + Newton (~2.5 us per GpSimd op on one partition), the Scalar Engine's
+    reciprocal (accurate only on [2^-42, 2^42), narrower than l's range), exp(-ln l) on ACT (wrong on the simulator's
+    large-logit stress case), and P^T as the stationary operand (interleaved PSUM accumulation groups: UB).
     bias_dve: fraction of (key-tile group, q block) jobs whose bias is added by the Vector Engine while evicting
       the scores (fp32 SBUF, then ACT exp from SBUF) instead of the identity matmul: moves PE work to the DVE.
     """

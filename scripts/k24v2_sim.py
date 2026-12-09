@@ -165,7 +165,7 @@ def loose_main(a):
         with open(a.out, "a") as f:
             for r in out:
                 f.write(json.dumps(r) + "\n")
-    return 0 if all(r["bound_ok"] and r["underflow_rows"] == 0 for r in out) else 1
+    return 0 if all(r["overflow_rows"] == 0 and r["underflow_rows"] == 0 for r in out) else 1
 
 
 def main(argv=None):
