@@ -73,14 +73,19 @@ class Knob:
 
 KNOBS = (
     Knob(P + "IMPL", "cte", ("cte", "v2"), ("v2",),
-         note="softmax core: cte = vendored attention_cte; v2 = keys-on-partitions kernel (boltz_neuron/k24v2_kernel.py, "
-              "no P^T transpose) for N % 32 == 0, N <= 2,048, D = 32, H = 4, else cte (tutorial #79)"),
-    Knob(P + "V2_BIAS_DVE", "0.75", ("0", "0.25", "0.3", "0.4", "0.5", "0.6", "0.7", "0.75", "0.8", "1"), ("0", "0.5", "1"),
-         requires=((P + "IMPL", "v2"),),
-         note="v2: fraction of score tiles whose bias the DVE adds (rest: identity matmul on the PE); only with IMPL=v2"),
+         note="softmax core: cte = vendored attention_cte; v2 = keys-on-partitions kernel "
+              "(boltz_neuron/k24v2_kernel.py, no P^T transpose) for N % 32 == 0, N <= 2,048, D = 32, H = 4, else cte "
+              "(tutorial #79)"),
+    Knob(P + "V2_BIAS_DVE", "0.75", ("0", "0.25", "0.3", "0.4", "0.5", "0.6", "0.7", "0.75", "0.8", "1"),
+         ("0", "0.5", "1"), requires=((P + "IMPL", "v2"),),
+         note="v2: fraction of score tiles whose bias the DVE adds (rest: identity matmul on the PE); only with "
+              "IMPL=v2"),
     Knob(P + "V2_NORM", "pe", ("pe", "dve"), ("dve",), requires=((P + "IMPL", "v2"),),
          note="v2: pe = fp32 PE transposes to q-major O, per-partition 1/l; dve = O^T, one-partition DVE reciprocal "
               "(slower at small N); only with IMPL=v2"),
+    Knob(P + "V2_ROWTILE", "0", ("0", "1"), ("1",), requires=((P + "IMPL", "v2"),),
+         note="v2: 1 = batches in pairs, their QK matmuls in the PE's two 64-row tiles (may run in parallel; perf "
+              "model -3%); only with IMPL=v2"),
     Knob(P + "LAYOUT", "auto", ("auto", "v1", "v2"), ("v1", "v2"),
          note="auto = v2 for the end node, v1 for the start node below 1,024 tokens (K-28)"),
     Knob(P + "I_CHUNK", "64", sweep=("32", "128"), kind="int", lo=1, hi=MAX_BS // HEADS,
@@ -172,7 +177,7 @@ def validate(env):
                 warns.append(f"{short(knob)}={e[knob]} has no effect with K24_LAYOUT=v2 (v2 ignores it)")
     if env.get(P + "PT") and P + "PT_PE_MAX_N" in env:
         warns.append("K24_PT is set, so K24_PT_PE_MAX_N is ignored")
-    v2_only = (P + "V2_BIAS_DVE", P + "V2_NORM")
+    v2_only = (P + "V2_BIAS_DVE", P + "V2_NORM", P + "V2_ROWTILE")
     if e[P + "IMPL"] != "v2":
         for knob in v2_only:
             if knob in env:
@@ -478,7 +483,8 @@ def _effective(K, starting, J):
     eff = {"layout": lay, "i_chunk": K.I_CHUNK, "kernel_calls": len(chunks), "rows_per_call": sorted(set(chunks)),
            "tpout": bool(K.TP_OUT) and lay == "v1", "bias": K.BIAS_PREC if lay == "v1" else "bf16",
            "split": K.SPLIT, "pt_pe_max_n": K._PT_PE_MAX_N, "lnc": K.LNC, **K._kernel_opts(J),
-           "impl": "v2" if v2 else "cte", "v2_bias_dve": K.V2_BIAS_DVE, "v2_norm": K.V2_NORM}
+           "impl": "v2" if v2 else "cte", "v2_bias_dve": K.V2_BIAS_DVE, "v2_norm": K.V2_NORM,
+           "v2_rowtile": K.V2_ROWTILE}
     cte = sys.modules.get("boltz_neuron.k24nkilib.core.attention.attention_cte")
     if cte is not None:
         eff.update(qk_rowtile=cte._K24_QK_ROWTILE, rowmax=cte._K24_ROWMAX, bias_mode=cte._K24_BIAS_MODE)
@@ -496,7 +502,9 @@ def _expected(env, J, starting):
         ic = int(e[P + "I_CHUNK"])
         impl = "v2" if k24v2.supported(J, C_HIDDEN, HEADS, ic if J % ic == 0 else (32 if J % 32 == 0 else J))[0] \
             else "cte"
-    return {"impl": impl, "v2_bias_dve": float(e[P + "V2_BIAS_DVE"]), "v2_norm": e[P + "V2_NORM"], "layout": lay, "i_chunk": int(e[P + "I_CHUNK"]), "tpout": e[P + "TPOUT"] == "1" and lay == "v1",
+    return {"impl": impl, "v2_bias_dve": float(e[P + "V2_BIAS_DVE"]), "v2_norm": e[P + "V2_NORM"],
+            "v2_rowtile": e[P + "V2_ROWTILE"] == "1", "layout": lay, "i_chunk": int(e[P + "I_CHUNK"]),
+            "tpout": e[P + "TPOUT"] == "1" and lay == "v1",
             "bias": e[P + "BIAS"] if lay == "v1" else "bf16", "k24_dge": e[P + "DGE"], "k24_pt": pt,
             "qk_rowtile": e[P + "QK_ROWTILE"] == "1", "rowmax": e[P + "ROWMAX"], "bias_mode": e[P + "BIAS_MODE"]}
 
@@ -936,7 +944,8 @@ def cpu_reference_check(quick=False, log=print):
                             e = errors(o, r64, n - pad)
                             worst["v2"] = max(worst.get("v2", 0.0), e["rel_l2"])
                             what = f"{tag} IMPL=v2 V2_NORM={norm} I_CHUNK={ic}"
-                            check(e["rel_l2"] < 2e-2 and bool(torch.isfinite(o).all()), f"{what}: rel_l2 {e['rel_l2']:.1e}")
+                            check(e["rel_l2"] < 2e-2 and bool(torch.isfinite(o).all()),
+                                  f"{what}: rel_l2 {e['rel_l2']:.1e}")
                             rows = sum(c["batch"] for c in emu2.calls) // HEADS
                             check(rows == n and all(c["norm"] == norm and c["J"] == n for c in emu2.calls),
                                   f"{what}: kernel calls {emu2.calls}"[:300])

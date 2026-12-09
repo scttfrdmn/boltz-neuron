@@ -14,6 +14,8 @@ from boltz_neuron import k24v2 as V  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 H, D = 4, 32
+V2_ENV = ("BOLTZ_NEURON_K24_IMPL", "BOLTZ_NEURON_K24_V2_BIAS_DVE", "BOLTZ_NEURON_K24_V2_NORM",
+          "BOLTZ_NEURON_K24_V2_ROWTILE")
 
 
 @pytest.fixture
@@ -22,14 +24,14 @@ def tri(monkeypatch):
     import boltz_neuron.k24_tri_attn as K
 
     def load(**env):
-        for k in ("BOLTZ_NEURON_K24_IMPL", "BOLTZ_NEURON_K24_V2_BIAS_DVE", "BOLTZ_NEURON_K24_V2_NORM"):
+        for k in V2_ENV:
             monkeypatch.delenv(k, raising=False)
         for k, v in env.items():
             monkeypatch.setenv(k, v)
         return importlib.reload(K)
 
     yield load
-    for k in ("BOLTZ_NEURON_K24_IMPL", "BOLTZ_NEURON_K24_V2_BIAS_DVE", "BOLTZ_NEURON_K24_V2_NORM"):
+    for k in V2_ENV:
         monkeypatch.delenv(k, raising=False)
     importlib.reload(K)
 
@@ -66,13 +68,14 @@ def test_impl_flag_default_v2_and_invalid(tri):
     assert K.IMPL == "cte" and K._use_v2(960, H, D) == (False, "BOLTZ_NEURON_K24_IMPL != v2")
     assert K._graph_fn(True, 416, H, D) is K._forward_fn and K._graph_fn(False, 960, H, D) is K._forward_fn_v2
     K = tri(BOLTZ_NEURON_K24_IMPL="v2")
-    assert K.IMPL == "v2" and K.V2_BIAS_DVE == 0.75 and K.V2_NORM == "pe"
+    assert K.IMPL == "v2" and K.V2_BIAS_DVE == 0.75 and K.V2_NORM == "pe" and K.V2_ROWTILE is False
     for start in (True, False):
         for n in (128, 416, 960, 1024):
             assert K._graph_fn(start, n, H, D) is K._forward_fn_k24v2
     assert K.CALLS["v2_unsupported"] == 0
-    K = tri(BOLTZ_NEURON_K24_IMPL=" V2 ", BOLTZ_NEURON_K24_V2_BIAS_DVE="0.25", BOLTZ_NEURON_K24_V2_NORM="dve")
-    assert K.IMPL == "v2" and K.V2_BIAS_DVE == 0.25 and K.V2_NORM == "dve"
+    K = tri(BOLTZ_NEURON_K24_IMPL=" V2 ", BOLTZ_NEURON_K24_V2_BIAS_DVE="0.25", BOLTZ_NEURON_K24_V2_NORM="dve",
+            BOLTZ_NEURON_K24_V2_ROWTILE="1")
+    assert K.IMPL == "v2" and K.V2_BIAS_DVE == 0.25 and K.V2_NORM == "dve" and K.V2_ROWTILE is True
     with pytest.raises(ValueError, match="BOLTZ_NEURON_K24_IMPL"):
         tri(BOLTZ_NEURON_K24_IMPL="v3")
 
@@ -123,12 +126,14 @@ def test_bench_knobs_accept_v2():
     assert B.validate({P + "IMPL": "v2", P + "V2_NORM": "dve", P + "V2_BIAS_DVE": "0"})[0] == []
     assert any("valid" in e for e in B.validate({P + "IMPL": "v3"})[0])
     assert any("no effect without K24_IMPL=v2" in w for w in B.validate({P + "V2_BIAS_DVE": "0.25"})[1])
+    assert any("no effect without K24_IMPL=v2" in w for w in B.validate({P + "V2_ROWTILE": "1"})[1])
+    assert B.validate({P + "IMPL": "v2", P + "V2_ROWTILE": "1"}) == ([], [])
     assert any("only for shapes v2 does not support" in w
                for w in B.validate({P + "IMPL": "v2", P + "PT": "pe"})[1])
     names = [c["name"] for c in B.build_matrix()]
     assert "K24_IMPL=v2" in names and "K24_IMPL=v2+K24_V2_BIAS_DVE=0" in names
     exp = B._expected({P + "IMPL": "v2"}, 960, True)
-    assert exp["impl"] == "v2" and exp["v2_norm"] == "pe" and exp["v2_bias_dve"] == 0.75
+    assert exp["impl"] == "v2" and exp["v2_norm"] == "pe" and exp["v2_bias_dve"] == 0.75 and not exp["v2_rowtile"]
     assert B._expected({P + "IMPL": "v2"}, 1000, True)["impl"] == "cte"
     assert B._expected({}, 960, True)["impl"] == "cte"
 
@@ -215,8 +220,9 @@ def test_module_graph_with_emulated_kernel(tri):
     B = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(B)
     torch.set_grad_enabled(False)
-    for norm in ("pe", "dve"):
-        K = tri(BOLTZ_NEURON_K24_IMPL="v2", BOLTZ_NEURON_K24_V2_NORM=norm, BOLTZ_NEURON_K24_I_CHUNK="16")
+    for norm, rt in (("pe", "0"), ("dve", "1")):
+        K = tri(BOLTZ_NEURON_K24_IMPL="v2", BOLTZ_NEURON_K24_V2_NORM=norm, BOLTZ_NEURON_K24_I_CHUNK="16",
+                BOLTZ_NEURON_K24_V2_ROWTILE=rt)
         emu = V.Emulated()
         K._kernel_v2 = lambda: emu
         for i, node in enumerate(B.NODES):
@@ -228,7 +234,8 @@ def test_module_graph_with_emulated_kernel(tri):
                 e = B.errors(o, B.reference64(mod, z, mask), n - pad)
                 assert e["rel_l2"] < 0.02 and torch.isfinite(o).all(), (norm, node, n, pad, e)
                 assert sum(c["batch"] for c in emu.calls) == H * n and {c["norm"] for c in emu.calls} == {norm}
-                assert all(c["batch"] == H * 16 and c["bias_dve"] == 0.75 and c["dge"] == "none" for c in emu.calls)
+                assert all(c["batch"] == H * 16 and c["bias_dve"] == 0.75 and c["dge"] == "none"
+                           and c["rowtile"] is (rt == "1") for c in emu.calls)
                 res = B.k24_call(K._res_wrap(K._forward_fn_k24v2), mod, z, mask)
                 assert (res - z - o).abs().max() < 1e-5
 
@@ -236,7 +243,8 @@ def test_module_graph_with_emulated_kernel(tri):
 # --------------------------------------------------------------------------------- NKI simulator (if present)
 
 @pytest.mark.parametrize("J", [128, 416])
-def test_simulator_matches_emulation(J, monkeypatch):
+@pytest.mark.parametrize("kw", [{}, {"rowtile": True, "norm": "dve"}])
+def test_simulator_matches_emulation(J, kw, monkeypatch):
     nki = pytest.importorskip("nki")
     monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "2")
     from boltz_neuron.k24v2_kernel import k24v2_attention
@@ -244,10 +252,11 @@ def test_simulator_matches_emulation(J, monkeypatch):
         q, k, v, bias, key_ok = case(J, kind=kind, seed=7)
         scale = 1.0 / math.sqrt(D)
         args = V.kernel_inputs(q, k, v, bias, key_ok, scale)
-        o = nki.simulate(k24v2_attention)(*args, scale=scale, bias_dve=0.5)
-        emu = V.emulate(*args, scale=scale)
+        o = nki.simulate(k24v2_attention)(*args, scale=scale, **kw)
+        emu = V.emulate(*args, scale=scale, norm=kw.get("norm", "pe"))
         assert torch.isfinite(o).all()
         if kind == "allmask":
             assert o.abs().max() == 0
         else:
-            assert rel(o, emu) < 1e-3 and rel(o.view(H, 2, J, D), V.reference(q, k, v, bias, scale)) < 0.02
+            o4 = o.view(H, 2, J, D) if "norm" not in kw else o.view(H, 2, D, J).transpose(-1, -2)
+            assert rel(o, emu) < 1e-3 and rel(o4, V.reference(q, k, v, bias, scale)) < 0.02

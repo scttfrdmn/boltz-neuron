@@ -61,6 +61,7 @@ if IMPL not in ("cte", "v2"):
 # to q-major O (per-partition 1/l), "dve" = O^T kept, single-partition DVE reciprocal + broadcast.
 V2_BIAS_DVE = float(os.environ.get("BOLTZ_NEURON_K24_V2_BIAS_DVE", "0.75"))
 V2_NORM = os.environ.get("BOLTZ_NEURON_K24_V2_NORM", "pe")
+V2_ROWTILE = os.environ.get("BOLTZ_NEURON_K24_V2_ROWTILE", "0") == "1"   # QK matmuls of batch pairs in 64-row PE tiles
 
 _cte = None
 _v2 = None
@@ -256,7 +257,8 @@ def _forward_fn_k24v2(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
     outs = []
     for c in range(nc):
         o = kern(qT[c].reshape(H * ic, D, J), kT[c].reshape(H * ic, D, J), v[c].reshape(H * ic, J, D),
-                 negm[c].reshape(H * ic, 1, J), biasT, scale=scale, norm=V2_NORM, bias_dve=V2_BIAS_DVE, dge=dge)
+                 negm[c].reshape(H * ic, 1, J), biasT, scale=scale, norm=V2_NORM, bias_dve=V2_BIAS_DVE, dge=dge,
+                 rowtile=V2_ROWTILE)
         outs.append(o.view(1, H, ic, J, D) if tp else o.view(1, H, ic, D, J))
     o = torch.cat(outs, 0) if nc > 1 else outs[0]                         # [nc, H, ic, J, D] (O^T: .., D, J)
     rr = real_rows.view(nc, 1, ic, 1, 1)

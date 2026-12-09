@@ -107,11 +107,12 @@ class Emulated:
     def __getitem__(self, grid):
         return self
 
-    def __call__(self, qT, kT, v, negm, biasT, scale=1.0, norm="pe", bias_dve=0.0, dge="none", **kw):
+    def __call__(self, qT, kT, v, negm, biasT, scale=1.0, norm="pe", bias_dve=0.75, dge="none", rowtile=False,
+                 **kw):
         B, D, J = qT.shape
         assert tuple(kT.shape) == (B, D, J) and tuple(v.shape) == (B, J, D) and tuple(negm.shape) == (B, 1, J)
         assert tuple(biasT.shape) == (biasT.shape[0], J, J) and biasT.dtype == torch.bfloat16 and B % 2 == 0
-        self.calls.append({"batch": B, "J": J, "norm": norm, "bias_dve": bias_dve, "dge": dge})
+        self.calls.append({"batch": B, "J": J, "norm": norm, "bias_dve": bias_dve, "dge": dge, "rowtile": rowtile})
         return emulate(qT, kT, v, negm, biasT, scale=scale, norm=norm)
 
 
