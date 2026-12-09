@@ -40,7 +40,7 @@ def test_knob_table_matches_the_code():
         else:   # DGE / PT: the kernel's module default is overwritten from the kernel kwargs on every call
             assert k.read == "trace" and name in (P + "DGE", P + "PT"), name
     assert "_K24_DGE = {" in cte and ".get(k24_dge, None)" in cte and "_K24_PT = k24_pt" in cte
-    mentioned = set(re.findall(r"BOLTZ_NEURON_K24_[A-Z_]*[A-Z]", tri + cte))
+    mentioned = set(re.findall(r"BOLTZ_NEURON_K24_[A-Z0-9_]*[A-Z0-9]", tri + cte))
     assert mentioned <= set(B.BY_ENV), mentioned - set(B.BY_ENV)
     for k in B.KNOBS:
         if k.scope == "module":

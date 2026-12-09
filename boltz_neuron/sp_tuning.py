@@ -102,3 +102,8 @@ def _load() -> None:
         "BOLTZ_NEURON_CAST_ONCE",
         "preconditioned forward kwargs casts cached per sample() call (patches.py, exact)",
     )
+    register_info(
+        "BOLTZ_NEURON_K24_IMPL",
+        "K-24 tri-attn softmax core: v2 = keys-on-partitions NKI kernel (no P^T transpose) where supported, "
+        "current kernel otherwise (k24_tri_attn.py, with BOLTZ_NEURON_TRI_ATTN=k24; tutorial #79)",
+    )

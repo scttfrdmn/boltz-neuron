@@ -29,6 +29,8 @@ import sys
 
 import torch
 
+from boltz_neuron import k24v2
+
 LNC = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
 I_CHUNK = int(os.environ.get("BOLTZ_NEURON_K24_I_CHUNK", "64"))  # rows i per kernel call
 # Bias precision. "bf16" (default): one bf16 copy of the bias. "hilo": the bias is split into two bf16 parts (hi + lo)
@@ -53,8 +55,11 @@ _PT_PE_MAX_N = int(os.environ.get("BOLTZ_NEURON_K24_PT_PE_MAX_N", "0"))
 IMPL = os.environ.get("BOLTZ_NEURON_K24_IMPL", "cte").strip().lower() or "cte"
 if IMPL not in ("cte", "v2"):
     raise ValueError(f"BOLTZ_NEURON_K24_IMPL={IMPL!r}: valid 'cte' (default) or 'v2'")
-# v2 kernel option: fraction of the score tiles whose bias the Vector Engine adds (the rest: identity matmul on PE).
+# v2 kernel options (kernel kwargs, so in the compile cache key): BIAS_DVE = fraction of the score tiles whose bias
+# the Vector Engine adds (the rest: identity matmul on the PE); NORM = how O is normalised: "pe" = fp32 PE transposes
+# to q-major O (per-partition 1/l), "dve" = O^T kept, single-partition DVE reciprocal + broadcast.
 V2_BIAS_DVE = float(os.environ.get("BOLTZ_NEURON_K24_V2_BIAS_DVE", "0.5"))
+V2_NORM = os.environ.get("BOLTZ_NEURON_K24_V2_NORM", "pe")
 
 _cte = None
 _v2 = None
@@ -210,7 +215,6 @@ def _use_v2(J, H, D):
     """(use the v2 kernel for this graph, reason if not). Decided before tracing, from static shapes only."""
     if IMPL != "v2":
         return False, "BOLTZ_NEURON_K24_IMPL != v2"
-    from boltz_neuron import k24v2
     return k24v2.supported(J, D, H, _v2_chunk(J))
 
 
@@ -218,9 +222,9 @@ def _forward_fn_k24v2(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
                       D: int):
     """K-24 v2 graph (BOLTZ_NEURON_K24_IMPL=v2): the projections straight into the v2 kernel's layouts
     (q^T, k^T [nc, H, ic, D, J], v [nc, H, ic, J, D]), the stabiliser m (k24v2.stabiliser_from_norms, O(B J D)),
-    the bias transposed once per call (biasT [H, k, q] bf16), and the gate / output projection on the kernel's O^T
-    layout [nc, H, ic, D, J]. Same math as _forward_fn; padded rows -> uniform average of v, as there."""
-    from boltz_neuron import k24v2
+    the bias transposed once per call (biasT [H, k, q] bf16), and the gate / output projection on the kernel's
+    output layout (V2_NORM=pe: o [nc, H, ic, J, D] as _forward_fn_v2; dve: O^T [nc, H, ic, D, J]). Same math as
+    _forward_fn; padded rows -> uniform average of v, as there."""
     if not starting:
         x = x.transpose(-2, -3)
         mask = mask.transpose(-1, -2)
@@ -241,7 +245,8 @@ def _forward_fn_k24v2(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
     qT = torch.einsum("cijk,hdk->chidj", xc, w_q.view(H, D, C))          # [nc, H, ic, D, J]
     kT = torch.einsum("cijk,hdk->chidj", xc, w_k.view(H, D, C))
     v = torch.einsum("cijk,hdk->chijd", xc, w_v.view(H, D, C))           # [nc, H, ic, J, D]
-    g = torch.sigmoid(torch.einsum("cijk,hdk->chidj", xc, w_g.view(H, D, C)))
+    tp = V2_NORM == "pe"                                                 # kernel output q-major o [B, J, D]
+    g = torch.sigmoid(torch.einsum("cijk,hdk->" + ("chijd" if tp else "chidj"), xc, w_g.view(H, D, C)))
     qn = qT.float().pow(2).sum(-2).sqrt()                                # [nc, H, ic, J]
     kn = kT.float().pow(2).sum(-2).sqrt()
     negm = (-k24v2.stabiliser_from_norms(qn, kn, bmax, key_ok, scale) / scale).to(qT.dtype)
@@ -250,14 +255,14 @@ def _forward_fn_k24v2(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
     outs = []
     for c in range(nc):
         o = kern(qT[c].reshape(H * ic, D, J), kT[c].reshape(H * ic, D, J), v[c].reshape(H * ic, J, D),
-                 negm[c].reshape(H * ic, 1, J), biasT, scale=scale, bias_dve=V2_BIAS_DVE, dge=dge)
-        outs.append(o.view(1, H, ic, D, J))
-    o = torch.cat(outs, 0) if nc > 1 else outs[0]                         # O^T [nc, H, ic, D, J]
+                 negm[c].reshape(H * ic, 1, J), biasT, scale=scale, norm=V2_NORM, bias_dve=V2_BIAS_DVE, dge=dge)
+        outs.append(o.view(1, H, ic, J, D) if tp else o.view(1, H, ic, D, J))
+    o = torch.cat(outs, 0) if nc > 1 else outs[0]                         # [nc, H, ic, J, D] (O^T: .., D, J)
     rr = real_rows.view(nc, 1, ic, 1, 1)
-    vmean = v.float().mean(dim=3, keepdim=True).transpose(-1, -2)         # [nc, H, ic, D, 1]
-    o = torch.where(rr, o, vmean.to(o.dtype).expand_as(o))
+    vmean = v.float().mean(dim=3, keepdim=True)                           # [nc, H, ic, 1, D]
+    o = torch.where(rr, o, (vmean if tp else vmean.transpose(-1, -2)).to(o.dtype).expand_as(o))
     o = o.to(g.dtype) * g
-    out = torch.einsum("chidj,ohd->cijo", o, w_o.view(-1, H, D)).reshape(1, I, J, -1)
+    out = torch.einsum(("chijd" if tp else "chidj") + ",ohd->cijo", o, w_o.view(-1, H, D)).reshape(1, I, J, -1)
     if not starting:
         out = out.transpose(-2, -3)
     return out

@@ -79,9 +79,9 @@ def kernel_inputs(q, k, v, bias, key_ok, scale):
     return qT, kT, v.reshape(H * R, J, D).contiguous(), negm.contiguous(), biasT
 
 
-def emulate(qT, kT, v, negm, biasT, scale=1.0, **kw):
+def emulate(qT, kT, v, negm, biasT, scale=1.0, norm="pe", **kw):
     """CPU stand-in for k24v2_attention with the kernel's arithmetic (fp32 PSUM, bf16 P, the stabiliser row in the
-    contraction, guarded denominator). Returns oT [B, D, J] in q's dtype."""
+    contraction, guarded denominator). Returns o [B, J, D] (norm="pe") or oT [B, D, J] (norm="dve"), q's dtype."""
     B, D, J = qT.shape
     H = biasT.shape[0]
     R = B // H
@@ -91,7 +91,25 @@ def emulate(qT, kT, v, negm, biasT, scale=1.0, **kw):
     p = torch.exp(scale * s).to(torch.bfloat16).to(f)
     num = torch.einsum("bkd,bkq->bdq", v.to(f), p)
     den = p.sum(1, keepdim=True).clamp(min=2.0 ** -115)
-    return (num * (1.0 / den)).to(qT.dtype)
+    o = (num * (1.0 / den)).to(qT.dtype)
+    return o.transpose(1, 2).contiguous() if norm == "pe" else o
+
+
+class Emulated:
+    """k24_tri_attn._kernel_v2() stand-in for CPU tests: kern[LNC](qT, kT, v, negm, biasT, **kw) -> emulate()."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __getitem__(self, grid):
+        return self
+
+    def __call__(self, qT, kT, v, negm, biasT, scale=1.0, norm="pe", bias_dve=0.0, dge="none", **kw):
+        B, D, J = qT.shape
+        assert tuple(kT.shape) == (B, D, J) and tuple(v.shape) == (B, J, D) and tuple(negm.shape) == (B, 1, J)
+        assert tuple(biasT.shape) == (biasT.shape[0], J, J) and biasT.dtype == torch.bfloat16 and B % 2 == 0
+        self.calls.append({"batch": B, "J": J, "norm": norm, "bias_dve": bias_dve, "dge": dge})
+        return emulate(qT, kT, v, negm, biasT, scale=scale, norm=norm)
 
 
 def reference(q, k, v, bias, scale):
