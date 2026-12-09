@@ -21,7 +21,8 @@ def all_off(monkeypatch):
 def test_registry_lists_every_fork_feature():
     sp_tuning.enabled()
     assert {"BOLTZ_NEURON_CAST_ONCE", "BOLTZ_NEURON_SKIP_NULL_GUIDANCE", "BOLTZ_NEURON_FUSED_STEP",
-            "BOLTZ_NEURON_TRIMUL_LAYOUT", "BOLTZ_NEURON_COUNT_LAUNCHES"} <= set(sp_tuning.FEATURES)
+            "BOLTZ_NEURON_TRIMUL_LAYOUT", "BOLTZ_NEURON_TRIMUL_NKI",
+            "BOLTZ_NEURON_COUNT_LAUNCHES"} <= set(sp_tuning.FEATURES)
     for f in sp_tuning.FEATURES.values():
         assert f.env.startswith("BOLTZ_NEURON_")  # recorded by the harness manifest prefix
         assert f.stage in sp_tuning.STAGES
@@ -38,6 +39,8 @@ def test_no_flag_no_change(all_off):
     import boltz_neuron.patches as P
 
     assert P._tm_prologue.__name__ == "_tm_prologue"  # trimul-layout not installed
+    for slot in ("_tm_epilogue", "_tm_epilogue_res", "_tm_mid"):  # trimul-nki not installed
+        assert getattr(P, slot).__name__ == slot and getattr(P, slot).__module__ == P.__name__
     assert importlib.reload(P)._CAST_ONCE is False
 
 
