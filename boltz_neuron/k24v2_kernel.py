@@ -32,8 +32,7 @@ import nki.language as nl
 PMAX = 128
 QBLK = 512          # q columns per matmul: one 2 KiB PSUM bank of fp32
 L_FLOOR = 2.0 ** -115   # denominator guard: a row with no unmasked key (l = 0) gives 0, not NaN
-L_SHIFT = 2.0 ** 28     # norm="act": 2^28 * [2^-115, 2^69] = the activation table's accurate range [2^-87, 2^97]
-ACT_FLOOR = 2.0 ** -87  # norm="act": reciprocal(2^28 l + 2^-87)
+ACT_FLOOR = 2.0 ** -120  # norm="act": 1 / l = exp(-ln(l + 2^-120))
 _DGE = {"none": "none", "sw": "swdge", "hw": "hwdge"}
 
 
@@ -77,8 +76,9 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="act", bias_dve=0.0,
     PV: P^T is the moving operand (<= 512 q columns), V' = [V | 1] stationary [keys, 33]; O'^T and the denominator
     row come out of one PSUM bank as [D + 1, q]; output oT [B, D, J].
     norm: how 1 / l is formed from the denominator row (one partition, q on the free axis):
-      "act" (default): Scalar Engine reciprocal(2^28 l + 2^-87) from PSUM (~0.7 us per q block) -> Vector broadcast
-              (nc_stream_shuffle) + multiply (x 2^28). Keeps the slow single-partition reciprocal off the DVE.
+      "act": Scalar Engine exp(-ln(l + 2^-120)) from PSUM (2 ACT instructions per q block) -> Vector broadcast
+              (nc_stream_shuffle) + multiply. Keeps the slow single-partition reciprocal off the DVE. (ACT's own
+              reciprocal is accurate only on [2^-42, 2^42), narrower than l's range: the simulator models that.)
       "dve":  max(l, 2^-115) and nisa.reciprocal on the Vector Engine (exact; ~6 ns per q on one partition, so the
               DVE binds at small J).
       (GpSimd rsqrt^2 + Newton was tried: ~2.5 us per GpSimd op on one partition, 3x slower than "dve".)
@@ -199,15 +199,13 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="act", bias_dve=0.0,
             nisa.nc_stream_shuffle(src=w[D:Da, :qn], dst=lb[:, :qn], shuffle_mask=[0] * 32)
             nisa.tensor_tensor(dst=o_sb[bi % 2][:, q0:q0 + qn], data1=op[0:D, :qn], data2=lb[:, :qn], op=nl.multiply)
         else:
-            # 1 / l on the Scalar Engine, read straight from PSUM: reciprocal(2^28 l + 2^-87). 2^28 [2^-115, 2^69] is the
-            # activation table's accurate range [2^-87, 2^97]; the 2^-87 term keeps l = 0 (no unmasked key) finite and
-            # perturbs l by < 2^-15 relative unless l < 2^-100 (Cauchy-Schwarz gap > ~109: next to the underflow cliff).
-            # The 2^28 is folded into the final multiply.
-            nisa.activation(dst=w[D:Da, :qn], op=nl.reciprocal, data=op[D:Da, :qn], scale=L_SHIFT,
-                            bias=floor_t[D:Da, 0:1])
+            # 1 / l = exp(-ln(l + 2^-120)) on the Scalar Engine, read straight from PSUM (ACT's reciprocal table is
+            # accurate only on [2^-42, 2^42), narrower than l's range). The 2^-120 keeps l = 0 (no unmasked key)
+            # finite (output 0) and perturbs l by < 2^-20 relative unless l < 2^-100 (next to the underflow cliff).
+            nisa.activation(dst=w[D:Da, :qn], op=nl.log, data=op[D:Da, :qn], bias=floor_t[D:Da, 0:1])
+            nisa.activation(dst=w[D:Da, :qn], op=nl.exp, data=w[D:Da, :qn], scale=-1.0)
             nisa.nc_stream_shuffle(src=w[D:Da, :qn], dst=lb[:, :qn], shuffle_mask=[0] * 32)
-            nisa.scalar_tensor_tensor(dst=o_sb[bi % 2][:, q0:q0 + qn], data=op[0:D, :qn], op0=nl.multiply,
-                                      operand0=L_SHIFT, op1=nl.multiply, operand1=lb[:, :qn])
+            nisa.tensor_tensor(dst=o_sb[bi % 2][:, q0:q0 + qn], data1=op[0:D, :qn], data2=lb[:, :qn], op=nl.multiply)
         if qi == len(qblks) - 1:
             _dma(out[b], o_sb[bi % 2], dge)
 
