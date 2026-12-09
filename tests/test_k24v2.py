@@ -137,7 +137,7 @@ def test_bench_knobs_accept_v2():
 
 @pytest.mark.parametrize("kind", ["normal", "stress"])
 def test_stabiliser_is_a_safe_bound(kind):
-    """m >= max_k logit - O_MARGIN (no overflow) and m <= max_k logit + 87 (no underflow) on these inputs."""
+    """m >= max_k logit - O_MARGIN (no overflow) and m <= max_k logit + UNDERFLOW (no underflow) on these inputs."""
     q, k, v, bias, key_ok = case(256, kind=kind, seed=3)
     scale = 1.0 / math.sqrt(D)
     st = V.looseness(q, k, bias, key_ok, scale)
@@ -149,7 +149,7 @@ def test_stabiliser_is_a_safe_bound(kind):
 
 def test_stabiliser_adversarial_bound_is_detected():
     """Large, mutually orthogonal q and k: the Cauchy-Schwarz bound is ~scale |q| |k| above the true max. The gap
-    exceeds the 127 window (rows underflow to 0), and the cheap diagonal check flags those rows."""
+    exceeds the 143 window (rows underflow to 0), and the cheap diagonal check flags those rows."""
     J, scale = 64, 1.0 / math.sqrt(D)
     q = torch.zeros(1, 1, J, D)
     k = torch.zeros(1, 1, J, D)
@@ -159,7 +159,7 @@ def test_stabiliser_adversarial_bound_is_detected():
     bias = torch.zeros(1, J, J)
     st = V.looseness(q, k, bias, key_ok, scale)
     assert st["cs_gap_max"] > V.O_MARGIN + V.UNDERFLOW and st["underflow_rows"] == J
-    assert st["at_risk_rows"] == J          # m_up - (diagonal logit) > 127: detectable without QK^T
+    assert st["at_risk_rows"] == J          # m_up - (diagonal logit) > 143: detectable without QK^T
     qT, kT, vb, negm, biasT = V.kernel_inputs(q, k, torch.ones(1, 1, J, D), bias, key_ok, scale)
     # (the kernel would return 0 for those rows: finite, but wrong; see the K-24 v2 report)
     o = V.emulate(qT, kT, vb, negm, biasT, scale=scale)

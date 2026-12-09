@@ -13,7 +13,7 @@ b = h * rows + i; bias_heads = H) and per key tile kt (<= 128 keys, on partition
                broadcast to partitions 0..D-1 with nc_stream_shuffle; oT [B, D, J]
 
 so there is no row max (the per-q stabiliser m enters through the extra contraction row; the caller guarantees
-m >= max_k(scale * q.k + bias) - 40, see k24v2.stabiliser), no partition reduction and no transpose of P.
+m >= max_k(scale * q.k + bias) - 64, see k24v2.stabiliser), no partition reduction and no transpose of P.
 
 NeuronCore-v3 rules relied on (nki 0.8 nisa.nc_matmul docstring):
   * "accumulate=False: Overwrites the PSUM destination. The first matmul targeting a PSUM location must use this

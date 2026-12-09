@@ -6,17 +6,20 @@ with keys on partitions, so P^T comes out of the exp in the layout the PV matmul
 stabiliser m enters the QK contraction as an extra row ([K | 1] . [Q | -m / scale]); it is not a row max. Any m
 gives the same softmax (it cancels between numerator and denominator up to rounding) as long as the exponents
 stay in range: with mx = max_k logit,
-    * m < mx - ~80: exp(.) * J * |v| can overflow the fp32 PSUM (inf / NaN);
-    * m > mx + ~87: every exp underflows (fp32 / bf16 normal floor e^-87.3): the row's denominator is 0.
-bf16 rounding of -m / scale moves m by < 2^-9 |m|, far inside that window.
+    * m < mx - ~70: exp(.) * J * |v| can overflow the fp32 PSUM (inf / NaN) for large J |v|;
+    * m > mx + ~80: the row's denominator falls below the kernel's guard 2^-115 = e^-79.7 (every exp underflows at
+      e^-87.3, the fp32 / bf16 smallest normal): the row comes out scaled down, or 0.
+-m / scale is rounded to bf16 once per (b, q), so the same shift applies to every key of a row: it cancels.
 
 stabiliser() uses an upper bound that costs O(B J D) (no QK^T), shifted down by O_MARGIN:
     m_up = max_k bias[h, q, k] + scale * |q| * max_k |k|     (Cauchy-Schwarz over the real keys; m_up >= mx)
     m    = m_up - O_MARGIN
-so exp(.) <= e^40 always (no overflow: J * |v| * e^40 << fp32 max for J <= 2048, |v| < 1e17), and a row underflows
-only if the Cauchy-Schwarz gap m_up - mx exceeds O_MARGIN + 87 = 127. Measured gaps (scripts/k24v2_sim.py loose,
-Boltz-2 weights; tests/test_k24v2.py): see the K-24 v2 report on tutorial #79. looseness() also counts the rows at
-risk from the attained diagonal logit L (mx >= L), so a caller can check an input without the full QK^T.
+so exp(.) <= e^64 always (no overflow: J * |v| * e^64 < fp32 max e^88.7 for J <= 2048 and |v| < 2e7), and a row
+underflows only if the Cauchy-Schwarz gap m_up - mx exceeds O_MARGIN + UNDERFLOW = 64 + 79 = 143. Measured gaps
+(scripts/k24v2_sim.py loose: Boltz-2 weights, layers 0-63, N = 416 / 960, LayerNorm'd random pair inputs): mean
+13-40, max 102 (layer 1); random q, k ~ N(0, 3) with bias ~ N(0, 10): max 111. Orthogonal large-norm q and k break
+it (tests/test_k24v2.py). looseness() also counts the rows at risk from the attained diagonal logit L (mx >= L), so a
+caller can check an input without the full QK^T.
 
 Masking (Boltz's pair mask is an outer product): masked keys carry -inf_ (1e9) in the bias, exactly as in the
 current K-24 path; m is computed over real keys only and clamped at M_FLOOR, so a row with no real key (only a
@@ -27,8 +30,8 @@ import math
 
 import torch
 
-O_MARGIN = 40.0     # m = m_up - 40: exp(.) <= e^40, so J * |v| * e^40 stays far below fp32 max (e^88.7)
-UNDERFLOW = 87.0    # exp(-87.3) is the fp32 / bf16 smallest normal
+O_MARGIN = 64.0     # m = m_up - 64: exp(.) <= e^64, so J * |v| * e^64 < fp32 max (e^88.7) for J <= 2048, |v| < 2e7
+UNDERFLOW = 79.0    # the row max term exp(mx - m) must stay above the kernel's denominator guard 2^-115 = e^-79.7
 M_FLOOR = -3.0e4    # rows whose keys are all masked: m would be ~-1e9 and -m/scale would cancel the -1e9 bias
 
 SUPPORTED_D = (32,)
@@ -121,9 +124,10 @@ def reference(q, k, v, bias, scale):
 
 def looseness(q, k, bias, key_ok, scale, o_margin=O_MARGIN):
     """Gap statistics of the bound against the exact row max (fp64), for the report and the tests. q, k [H, R, J, D].
-    cs_gap = m_up - max_k logit (>= 0); underflow_rows: rows with m - max > 87 (all-zero rows); overflow_rows: rows
-    with max - m > o_margin + 1e-3 (cannot happen: the bound holds); at_risk_rows: rows where the cheap check
-    m_up - L > o_margin + 87 fires (L = the diagonal logit, a lower bound of the max when the diagonal key is real)."""
+    cs_gap = m_up - max_k logit (>= 0); underflow_rows: rows with m - max > UNDERFLOW (scaled-down or zero rows);
+    overflow_rows: rows with max - m > o_margin + 1e-3 (cannot happen: the bound holds); at_risk_rows: rows where the
+    cheap check m_up - L > o_margin + UNDERFLOW fires (L = the diagonal logit, a lower bound of the max when the
+    diagonal key is real)."""
     m, m_up = stabiliser(q, k, bias, key_ok, scale, o_margin, detail=True)
     d = torch.float64
     s = scale * torch.einsum("hrqd,hrkd->hrqk", q.to(d), k.to(d)) + bias.to(d)[:, None]
