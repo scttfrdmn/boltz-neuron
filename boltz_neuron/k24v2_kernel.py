@@ -25,8 +25,6 @@ NeuronCore-v3 rules relied on (nki 0.8 nisa.nc_matmul docstring):
 Inputs (DRAM): qT, kT [B, D, J] (bf16), v [B, J, D], negm [B, 1, J] (= -m / scale, same dtype as q),
 biasT [H, J, J] bf16 (= (bias / scale)^T: biasT[h, k, q], key mask folded in). Output oT [B, D, J] (q dtype).
 """
-import math
-
 import nki
 import nki.isa as nisa
 import nki.language as nl
@@ -34,7 +32,6 @@ import nki.language as nl
 PMAX = 128
 QBLK = 512          # q columns per matmul: one 2 KiB PSUM bank of fp32
 L_FLOOR = 2.0 ** -115   # denominator guard: a row with no unmasked key (l = 0) gives 0, not NaN
-ACT_SHIFT = 5           # norm="act": 1 / l = exp(-ln(2^-5 l + 2^-80) - 5 ln 2)
 _DGE = {"none": "none", "sw": "swdge", "hw": "hwdge"}
 
 
@@ -71,22 +68,18 @@ def bias_on_dve(c, frac):
 
 
 @nki.jit
-def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="dve", bias_dve=0.0, group=2, s_bufs=3, p_bufs=3,
+def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, bias_dve=0.0, group=2, s_bufs=3, p_bufs=3,
                     o_bufs=2, lag=2, dge="none", onezero=False):
     """softmax(scale * (q k^T + biasT[h]^T) - m) v per batch. See the module docstring.
 
     PV: P^T is the moving operand (<= 512 q columns), V' = [V | 1] stationary [keys, 33]; O'^T and the denominator
     row come out of one PSUM bank as [D + 1, q]; output oT [B, D, J].
-    norm: how 1 / l is formed from the denominator row (one partition, q on the free axis):
-      "act": Scalar Engine exp(-ln(2^-5 l) - 5 ln 2) from PSUM (2 ACT instructions per q block) -> Vector broadcast
-              (nc_stream_shuffle) + multiply. Keeps the slow single-partition reciprocal off the DVE. (ACT's own
-              reciprocal is accurate only on [2^-42, 2^42), narrower than l's range: the simulator models that.)
-              Safe for a Cauchy-Schwarz gap <= 81 (log's accurate range), vs <= 127 for "dve".
-      "dve" (default): max(l, 2^-115) and nisa.reciprocal on the Vector Engine (exact over fp32; ~6 ns per q on one
-              partition, so the DVE binds at small J; at J = 960 the kernel is PE-bound either way).
-      (GpSimd rsqrt^2 + Newton was tried: ~2.5 us per GpSimd op on one partition, 3x slower than "dve".)
-    (P^T as the stationary operand with V' moving was tried: its per-128-q accumulators interleave within one PSUM
-    bank, which the simulator flags as undefined accumulate behaviour, and it needs 4x the PV matmuls.)
+    Normalisation: 1 / max(l, 2^-115) by nisa.reciprocal on the Vector Engine (fp32, exact) on the one-partition
+    denominator row, broadcast to D partitions (nc_stream_shuffle), one multiply. The reciprocal costs ~6 ns per q
+    (single partition), so the DVE binds at small J (416); at J = 960 the kernel is PE-bound. Tried and dropped:
+    GpSimd rsqrt^2 + Newton (~2.5 us per GpSimd op on one partition, 3x slower), the Scalar Engine's reciprocal
+    (accurate only on [2^-42, 2^42), narrower than l's range) and exp(-ln l) on ACT (wrong on the simulator's
+    large-logit stress case).
     bias_dve: fraction of (key-tile group, q block) jobs whose bias is added by the Vector Engine while evicting
       the scores (fp32 SBUF, then ACT exp from SBUF) instead of the identity matmul: moves PE work to the DVE.
     """
@@ -95,7 +88,6 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="dve", bias_dve=0.0,
     assert tuple(kT.shape) == (B, D, J) and tuple(v.shape) == (B, J, D), (kT.shape, v.shape)
     assert tuple(negm.shape) == (B, 1, J) and tuple(biasT.shape) == (H, J, J), (negm.shape, biasT.shape)
     assert D == 32, "K-24 v2: D must be 32 (denominator row at partition 32 for nc_stream_shuffle)"
-    assert norm in ("act", "dve"), norm
     out = nl.ndarray((B, D, J), dtype=qT.dtype, buffer=nl.shared_hbm)
 
     grid_ndim = nl.program_ndim()
@@ -128,11 +120,6 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="dve", bias_dve=0.0,
     r_sb = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
     w_sb = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
     l_sb = [nl.ndarray((D, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
-    if norm == "act":
-        c_floor = nl.ndarray((Da, 1), dtype=nl.float32, buffer=nl.sbuf)
-        c_shift = nl.ndarray((Da, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.memset(c_floor, value=2.0 ** -80)
-        nisa.memset(c_shift, value=-ACT_SHIFT * math.log(2.0))
     # constant rows: K' = [K | 1] (row D), V' = [V | 1] (column D); the loads below never write them
     for s in range(nq):
         nisa.memset(k_sb[s][D:Da, :], value=1.0)
@@ -199,21 +186,10 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="dve", bias_dve=0.0,
     def normalise(bi, b, qi, ob):
         q0, qn = qblks[qi]
         op, r, w, lb = o_ps[ob], r_sb[ob], w_sb[ob], l_sb[ob]
-        if norm == "dve":
-            nisa.tensor_scalar(dst=r[D:Da, :qn], data=op[D:Da, :qn], op0=nl.maximum, operand0=L_FLOOR)
-            nisa.reciprocal(dst=w[D:Da, :qn], data=r[D:Da, :qn])
-            nisa.nc_stream_shuffle(src=w[D:Da, :qn], dst=lb[:, :qn], shuffle_mask=[0] * 32)
-            nisa.tensor_tensor(dst=o_sb[bi % 2][:, q0:q0 + qn], data1=op[0:D, :qn], data2=lb[:, :qn], op=nl.multiply)
-        else:
-            # 1 / l = exp(-ln(2^-ACT_SHIFT l + 2^-80) - ACT_SHIFT ln 2) on the Scalar Engine, read from PSUM. ACT's
-            # reciprocal table is accurate only on [2^-42, 2^42) and log on [2^-64, 2^64] (the simulator models both):
-            # 2^-5 l is in log's range for l in [2^-59, 2^69] (J <= 2048: l <= J e^40), i.e. a Cauchy-Schwarz gap up to
-            # 40 + 59 ln 2 = 81 (norm="dve": 127). The 2^-80 keeps l = 0 (no unmasked key) finite (output 0).
-            nisa.activation(dst=w[D:Da, :qn], op=nl.log, data=op[D:Da, :qn], scale=2.0 ** -ACT_SHIFT,
-                            bias=c_floor[D:Da, 0:1])
-            nisa.activation(dst=w[D:Da, :qn], op=nl.exp, data=w[D:Da, :qn], scale=-1.0, bias=c_shift[D:Da, 0:1])
-            nisa.nc_stream_shuffle(src=w[D:Da, :qn], dst=lb[:, :qn], shuffle_mask=[0] * 32)
-            nisa.tensor_tensor(dst=o_sb[bi % 2][:, q0:q0 + qn], data1=op[0:D, :qn], data2=lb[:, :qn], op=nl.multiply)
+        nisa.tensor_scalar(dst=r[D:Da, :qn], data=op[D:Da, :qn], op0=nl.maximum, operand0=L_FLOOR)
+        nisa.reciprocal(dst=w[D:Da, :qn], data=r[D:Da, :qn])
+        nisa.nc_stream_shuffle(src=w[D:Da, :qn], dst=lb[:, :qn], shuffle_mask=[0] * 32)
+        nisa.tensor_tensor(dst=o_sb[bi % 2][:, q0:q0 + qn], data1=op[0:D, :qn], data2=lb[:, :qn], op=nl.multiply)
         if qi == len(qblks) - 1:
             _dma(out[b], o_sb[bi % 2], dge)
 
