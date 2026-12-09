@@ -77,7 +77,7 @@ def _tile(n):
 
 @nki.jit
 def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", bias_dve=0.75, group=2, s_bufs=None,
-                    p_bufs=3, o_bufs=2, lag=2, dge="none", onezero=False, rowtile=False):
+                    p_bufs=3, o_bufs=2, lag=2, dge="none", onezero=False, rowtile=False, tp_onezero=True):
     """softmax(scale * (q k^T + biasT[h]^T) - m) v per batch. See the module docstring.
 
     PV: P^T is the moving operand (<= 512 q columns), V' = [V | 1] stationary [keys, 33]; O'^T and the denominator
@@ -94,6 +94,8 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", b
     rowtile: process batches in pairs, the second one's [K | 1] / [Q | -m/scale] at SBUF partitions 64..96, and run
       the two QK matmuls (contraction 33 <= 64 rows) in the PE's two 64-row tiles (nc_matmul tiling mode,
       tile_position (0, 0) and (64, 0)), which may execute in parallel.
+    tp_onezero: tell the PE the fp32 identity of the norm="pe" transposes is ones/zeros (is_moving_onezero; nki: up
+      to 2x faster for fp32 moving). The transpose stays bit-exact.
     """
     B, D, J = qT.shape
     H = biasT.shape[0]
@@ -254,7 +256,8 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", b
                 nisa.tensor_copy(dst=oe[:, :qn], src=op[:, :qn])
             chunks = [(c0, min(PMAX, qn - c0)) for c0 in range(0, qn, PMAX)]
             for ci, (c0, n) in enumerate(chunks):
-                nisa.nc_matmul(tps[:n, ci, :], oe[:, c0:c0 + n], ident32[:Da, :Da], is_transpose=True)
+                nisa.nc_matmul(tps[:n, ci, :], oe[:, c0:c0 + n], ident32[:Da, :Da], is_transpose=True,
+                               is_moving_onezero=tp_onezero)
             nfull = sum(1 for _, n in chunks if n == PMAX)
             if nfull:
                 nisa.tensor_scalar(dst=r[:, 0:nfull], data=tps[:, 0:nfull, D], op0=nl.maximum, operand0=L_FLOOR)
