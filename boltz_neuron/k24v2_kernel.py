@@ -7,7 +7,7 @@ b = h * rows + i; bias_heads = H) and per key tile kt (<= 128 keys, on partition
                + [K | 1]^T @ [Q | -m/scale]^T              PE, accumulate=True: contraction D + 1 = 33 rows
     P^T[k, q]  = exp(scale * S^T[k, q])                    ACT, PSUM -> SBUF bf16, already in the layout PV needs
     O'^T[:, q] += [V | 1]^T @ P^T                          PE, V' = [V | 1] stationary [keys, 33], P^T moving (<= 512 q)
-    O^T[d, q]  = O'^T[d, q] / max(O'^T[D, q], 1e-30)       DVE: row D of O'^T is the softmax denominator; it is
+    O^T[d, q]  = O'^T[d, q] / max(O'^T[D, q], 2^-115)       DVE: row D of O'^T is the softmax denominator; it is
                                                            broadcast to partitions 0..D-1 with nc_stream_shuffle
 
 so there is no row max (the per-q stabiliser m enters through the extra contraction row; the caller guarantees
@@ -31,6 +31,8 @@ import nki.language as nl
 
 PMAX = 128
 QBLK = 512          # q columns per matmul: one 2 KiB PSUM bank of fp32
+L_FLOOR = 2.0 ** -115   # denominator guard: a row with no unmasked key (l = 0) gives 0, not NaN
+L_SHIFT = 2.0 ** 28     # norm="pool": 2^28 * [2^-115, 2^69] = rsqrt's accurate range [2^-87, 2^97]
 _DGE = {"none": "none", "sw": "swdge", "hw": "hwdge"}
 
 
@@ -74,7 +76,7 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, pv="moving", norm="pool",
     pv="moving" (default): P^T is the moving operand (<= 512 q columns), V' = [V | 1] stationary; O^T and the
       denominator row come out of PSUM as [D + 1, q]; output oT [B, D, J].
       norm: how 1 / l is formed from the denominator row (one partition, q on the free axis):
-        "pool": Vector guard max(l, 1e-30) -> GpSimd rsqrt, square and one Newton step (fp32, ~1 ulp) -> Vector
+        "pool": Vector guard max(l, 2^-115) * 2^28 -> GpSimd rsqrt, square and one Newton step (fp32, ~1 ulp) -> Vector
                 broadcast (nc_stream_shuffle) + multiply. Keeps the slow single-partition reciprocal off the DVE.
         "dve":  nisa.reciprocal on the Vector Engine (exact; ~6 ns per q on one partition).
     pv="stationary": P^T is the stationary operand, V' = [V | 1] moving (33 columns): O' comes out as [q, D + 1]
@@ -194,11 +196,17 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, pv="moving", norm="pool",
     def normalise_moving(bi, b, qi, ob):
         q0, qn = qblks[qi]
         op, r, w, lb = o_ps[ob], r_sb[ob], w_sb[ob], l_sb[ob]
-        nisa.tensor_scalar(dst=r[D:Da, :qn], data=op[D:Da, :qn], op0=nl.maximum, operand0=1e-30)
         if norm == "dve":
+            nisa.tensor_scalar(dst=r[D:Da, :qn], data=op[D:Da, :qn], op0=nl.maximum, operand0=L_FLOOR)
             nisa.reciprocal(dst=w[D:Da, :qn], data=r[D:Da, :qn])
+            nisa.nc_stream_shuffle(src=w[D:Da, :qn], dst=lb[:, :qn], shuffle_mask=[0] * 32)
+            nisa.tensor_tensor(dst=o_sb[bi % 2][:, q0:q0 + qn], data1=op[0:D, :qn], data2=lb[:, :qn], op=nl.multiply)
         else:
-            # 1 / l on GpSimd: y = rsqrt(l)^2, then one Newton step y (2 - l y) (rsqrt's approximation error squared)
+            # 1 / l on GpSimd (idle otherwise; the single-partition DVE reciprocal costs ~6 ns per q): r = 2^28 l lies
+            # in rsqrt's accurate range [2^-87, 2^97] for l in [L_FLOOR = 2^-115, 2^69]; y = rsqrt(r)^2 then one
+            # Newton step y (2 - r y) squares rsqrt's relative error; the 2^28 is folded into the final multiply.
+            nisa.tensor_scalar(dst=r[D:Da, :qn], data=op[D:Da, :qn], op0=nl.maximum, operand0=L_FLOOR,
+                               op1=nl.multiply, operand1=L_SHIFT)
             nisa.activation(dst=w[D:Da, :qn], op=nl.rsqrt, data=r[D:Da, :qn], engine=nisa.gpsimd_engine)
             nisa.tensor_tensor(dst=w[D:Da, :qn], data1=w[D:Da, :qn], data2=w[D:Da, :qn], op=nl.multiply,
                                engine=nisa.gpsimd_engine)
@@ -208,8 +216,9 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, pv="moving", norm="pool",
                                operand1=2.0, engine=nisa.gpsimd_engine)
             nisa.tensor_tensor(dst=w[D:Da, :qn], data1=w[D:Da, :qn], data2=r[D:Da, :qn], op=nl.multiply,
                                engine=nisa.gpsimd_engine)
-        nisa.nc_stream_shuffle(src=w[D:Da, :qn], dst=lb[:, :qn], shuffle_mask=[0] * 32)
-        nisa.tensor_tensor(dst=o_sb[bi % 2][:, q0:q0 + qn], data1=op[0:D, :qn], data2=lb[:, :qn], op=nl.multiply)
+            nisa.nc_stream_shuffle(src=w[D:Da, :qn], dst=lb[:, :qn], shuffle_mask=[0] * 32)
+            nisa.scalar_tensor_tensor(dst=o_sb[bi % 2][:, q0:q0 + qn], data=op[0:D, :qn], op0=nl.multiply,
+                                      operand0=L_SHIFT, op1=nl.multiply, operand1=lb[:, :qn])
         if qi == len(qblks) - 1:
             _dma(out[b], o_sb[bi % 2], dge)
 
@@ -219,11 +228,12 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, pv="moving", norm="pool",
         chunks = [(c0, min(PMAX, qn - c0)) for c0 in range(0, qn, PMAX)]
         nfull = sum(1 for _, n in chunks if n == PMAX)
         if nfull:
-            nisa.tensor_scalar(dst=r[:, 0:nfull], data=op[:, 0:nfull, D], op0=nl.maximum, operand0=1e-30)
+            nisa.tensor_scalar(dst=r[:, 0:nfull], data=op[:, 0:nfull, D], op0=nl.maximum, operand0=L_FLOOR)
             nisa.reciprocal(dst=r[:, 0:nfull], data=r[:, 0:nfull])
         if nfull < len(chunks):
             n = chunks[-1][1]
-            nisa.tensor_scalar(dst=r[:n, nfull:nfull + 1], data=op[:n, nfull, D:Da], op0=nl.maximum, operand0=1e-30)
+            nisa.tensor_scalar(dst=r[:n, nfull:nfull + 1], data=op[:n, nfull, D:Da], op0=nl.maximum,
+                               operand0=L_FLOOR)
             nisa.reciprocal(dst=r[:n, nfull:nfull + 1], data=r[:n, nfull:nfull + 1])
         for ci, (c0, n) in enumerate(chunks):
             cg = (q0 + c0) // PMAX

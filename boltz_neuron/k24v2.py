@@ -20,7 +20,7 @@ risk from the attained diagonal logit L (mx >= L), so a caller can check an inpu
 
 Masking (Boltz's pair mask is an outer product): masked keys carry -inf_ (1e9) in the bias, exactly as in the
 current K-24 path; m is computed over real keys only and clamped at M_FLOOR, so a row with no real key (only a
-padded row) gives exp(.) = 0 everywhere, a zero denominator and output 0 (the kernel guards 1 / max(l, 1e-30));
+padded row) gives exp(.) = 0 everywhere, a zero denominator and output 0 (the kernel guards 1 / max(l, 2^-115));
 k24_tri_attn replaces padded rows by the uniform average of v outside the kernel, as for the current kernel.
 """
 import math
@@ -92,7 +92,7 @@ def emulate(qT, kT, v, negm, biasT, scale=1.0, **kw):
     s = s + biasT.to(f).repeat_interleave(R, 0)
     p = torch.exp(scale * s).to(torch.bfloat16).to(f)
     num = torch.einsum("bkd,bkq->bdq", v.to(f), p)
-    den = p.sum(1, keepdim=True).clamp(min=1e-30)
+    den = p.sum(1, keepdim=True).clamp(min=2.0 ** -115)
     return (num * (1.0 / den)).to(qT.dtype)
 
 
