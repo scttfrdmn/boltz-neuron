@@ -59,11 +59,12 @@ def run_v2(q, k, v, bias, key_ok, scale, **kw):
     from boltz_neuron.k24v2_kernel import k24v2_attention
     qT, kT, vb, negm, biasT = V.kernel_inputs(q, k, v, bias, key_ok, scale)
     t = time.time()
-    oT = nki.simulate(k24v2_attention)(qT, kT, vb, negm, biasT, scale=scale, **kw)
+    o = nki.simulate(k24v2_attention)(qT, kT, vb, negm, biasT, scale=scale, **kw)
     dt = time.time() - t
     Hh, R, J, Dd = q.shape
     emu = V.emulate(qT, kT, vb, negm, biasT, scale=scale)
-    return oT.reshape(Hh, R, Dd, J).transpose(-1, -2), dt, emu.reshape(Hh, R, Dd, J).transpose(-1, -2)
+    o = o.reshape(Hh, R, J, Dd) if kw.get("pv") == "stationary" else o.reshape(Hh, R, Dd, J).transpose(-1, -2)
+    return o, dt, emu.reshape(Hh, R, Dd, J).transpose(-1, -2)
 
 
 def run_cte(q, k, v, bias, scale):
@@ -91,8 +92,8 @@ def sim_main(a):
                 ref_cte = v.to(torch.float64).mean(2, keepdim=True).expand_as(ref)
             else:
                 ref = ref_cte = V.reference(q, k, v, bias, scale)
-            o2, t2, emu = run_v2(q, k, v, bias, key_ok, scale)
-            row = {"J": J, "case": case, "rows": a.rows, "B": H * a.rows, "lnc": os.environ.get(
+            o2, t2, emu = run_v2(q, k, v, bias, key_ok, scale, **json.loads(a.kw))
+            row = {"J": J, "case": case, "rows": a.rows, "B": H * a.rows, "kw": json.loads(a.kw), "lnc": os.environ.get(
                 "NEURON_LOGICAL_NC_CONFIG"), "v2": errs(o2, ref), "v2_sim_s": round(t2, 1),
                 "v2_vs_emulation": errs(o2, emu)}
             if case != "allmask":
@@ -176,6 +177,7 @@ def main(argv=None):
     s.add_argument("--cases", nargs="+", default=["normal", "stress", "allmask"])
     s.add_argument("--seed", type=int, default=0)
     s.add_argument("--no-cte", action="store_true")
+    s.add_argument("--kw", default="{}", help="v2 kernel kwargs (JSON), e.g. '{\"pv\": \"stationary\"}'")
     s.add_argument("--tol", type=float, default=0.02)
     s.add_argument("--out")
     lo = sub.add_parser("loose")

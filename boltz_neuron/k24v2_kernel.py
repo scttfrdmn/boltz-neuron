@@ -60,15 +60,36 @@ def plan(B, D, J, H, group=2, nprog=1):
             "batches": [list(range(p * bpc, (p + 1) * bpc)) for p in range(nprog)]}
 
 
+def bias_on_dve(c, frac):
+    """True if job c adds its bias on the Vector Engine (PSUM + SBUF -> SBUF fp32) instead of the identity matmul:
+    a fraction `frac` of the jobs, evenly spread."""
+    return frac > 0 and int((c + 1) * frac) > int(c * frac)
+
+
 @nki.jit
-def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, group=2, s_bufs=3, p_bufs=3, o_bufs=2, lag=2, dge="none"):
-    """softmax(scale * (q k^T + biasT[h]^T) - m) v per batch, written as O^T. See the module docstring."""
+def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, pv="moving", norm="pool", bias_dve=0.0, group=2, s_bufs=3,
+                    p_bufs=3, o_bufs=2, lag=2, dge="none", onezero=False):
+    """softmax(scale * (q k^T + biasT[h]^T) - m) v per batch. See the module docstring.
+
+    pv="moving" (default): P^T is the moving operand (<= 512 q columns), V' = [V | 1] stationary; O^T and the
+      denominator row come out of PSUM as [D + 1, q]; output oT [B, D, J].
+      norm: how 1 / l is formed from the denominator row (one partition, q on the free axis):
+        "pool": Vector guard max(l, 1e-30) -> GpSimd rsqrt, square and one Newton step (fp32, ~1 ulp) -> Vector
+                broadcast (nc_stream_shuffle) + multiply. Keeps the slow single-partition reciprocal off the DVE.
+        "dve":  nisa.reciprocal on the Vector Engine (exact; ~6 ns per q on one partition).
+    pv="stationary": P^T is the stationary operand, V' = [V | 1] moving (33 columns): O' comes out as [q, D + 1]
+      (q on partitions), 1 / l is a [q, 1] Vector reciprocal; output o [B, J, D] (the current kernel's layout).
+    bias_dve: fraction of (key-tile group, q block) jobs whose bias is added by the Vector Engine while evicting
+      the scores (fp32 SBUF, then ACT exp from SBUF) instead of the identity matmul: moves PE work to the DVE.
+    """
     B, D, J = qT.shape
     H = biasT.shape[0]
     assert tuple(kT.shape) == (B, D, J) and tuple(v.shape) == (B, J, D), (kT.shape, v.shape)
     assert tuple(negm.shape) == (B, 1, J) and tuple(biasT.shape) == (H, J, J), (negm.shape, biasT.shape)
     assert D == 32, "K-24 v2: D must be 32 (denominator row at partition 32 for nc_stream_shuffle)"
-    oT = nl.ndarray((B, D, J), dtype=qT.dtype, buffer=nl.shared_hbm)
+    assert pv in ("moving", "stationary") and norm in ("pool", "dve"), (pv, norm)
+    moving = pv == "moving"
+    out = nl.ndarray((B, D, J) if moving else (B, J, D), dtype=qT.dtype, buffer=nl.shared_hbm)
 
     grid_ndim = nl.program_ndim()
     nprog, pid = (nl.num_programs(axes=0), nl.program_id(axis=0)) if grid_ndim != 0 else (1, 0)
@@ -78,6 +99,7 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, group=2, s_bufs=3, p_bufs
     nkt = len(ktiles)
     gmax = max(len(g) for g in groups)
     Da = D + 1
+    nqc = QBLK // PMAX                                # 128-q chunks per q block (pv="stationary")
 
     ident = nl.shared_identity_matrix(PMAX, dtype=nl.bfloat16)
     nj = len(qblks) * len(groups)                     # jobs (q block x key-tile group) per batch
@@ -91,12 +113,21 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, group=2, s_bufs=3, p_bufs
     q_sb = [nl.ndarray((Da, J), dtype=qT.dtype, buffer=nl.sbuf) for _ in range(nq)]
     k_sb = [nl.ndarray((Da, J), dtype=kT.dtype, buffer=nl.sbuf) for _ in range(nq)]
     v_sb = [nl.ndarray((PMAX, nkt, Da), dtype=v.dtype, buffer=nl.sbuf) for _ in range(nq)]
-    o_sb = [nl.ndarray((D, J), dtype=qT.dtype, buffer=nl.sbuf) for _ in range(2)]
     s_ps = [nl.ndarray((PMAX, gmax, QBLK), dtype=nl.float32, buffer=nl.psum) for _ in range(s_bufs)]
     p_sb = [nl.ndarray((PMAX, gmax, QBLK), dtype=nl.bfloat16, buffer=nl.sbuf) for _ in range(p_bufs)]
-    o_ps = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.psum) for _ in range(o_bufs)]
-    r_sb = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
-    l_sb = [nl.ndarray((D, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
+    sf_sb = ([nl.ndarray((PMAX, gmax, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(2)]
+             if bias_dve > 0 else None)
+    if moving:
+        o_sb = [nl.ndarray((D, J), dtype=qT.dtype, buffer=nl.sbuf) for _ in range(2)]
+        o_ps = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.psum) for _ in range(o_bufs)]
+        r_sb = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
+        w_sb = [nl.ndarray((Da, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
+        l_sb = [nl.ndarray((D, QBLK), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
+    else:
+        nqc_all = (J + PMAX - 1) // PMAX
+        o_sb = [nl.ndarray((PMAX, nqc_all, D), dtype=qT.dtype, buffer=nl.sbuf) for _ in range(2)]
+        o_ps = [nl.ndarray((PMAX, nqc, Da), dtype=nl.float32, buffer=nl.psum) for _ in range(o_bufs)]
+        r_sb = [nl.ndarray((PMAX, nqc), dtype=nl.float32, buffer=nl.sbuf) for _ in range(o_bufs)]
     # constant rows: K' = [K | 1] (row D), V' = [V | 1] (column D); the loads below never write them
     for s in range(nq):
         nisa.memset(k_sb[s][D:Da, :], value=1.0)
@@ -106,13 +137,13 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, group=2, s_bufs=3, p_bufs
     head_last_job = {}
     for c, (bi, b, qi, gi) in enumerate(jobs):
         head_last_job[heads.index(b // rows)] = c
-    state = {"loaded": set(), "bias": set(), "pending": []}
+    state = {"loaded": set(), "bias": set(), "pending": [], "ndve": 0}
 
     # Program order is the semantics (the compiler only overlaps what the dependencies allow), so a load into a
     # slot is emitted only after every PV that reads the slot's previous contents has been emitted.
     def flush_until(c):
         while state["pending"] and state["pending"][0] <= c:
-            pv(state["pending"].pop(0))
+            pv_job(state["pending"].pop(0))
 
     def load_bias(hi):
         if hi in state["bias"] or hi >= len(heads):
@@ -144,13 +175,65 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, group=2, s_bufs=3, p_bufs
         st, pt = s_ps[c % s_bufs], p_sb[c % p_bufs]
         g = groups[gi]
         kn = ktiles[g[0]][1]
+        on_dve = bias_on_dve(c, bias_dve)
         for j, t in enumerate(g):
             k0 = ktiles[t][0]
-            nisa.nc_matmul(st[:kn, j, :qn], ident[:kn, :kn], bs[:kn, t, q0:q0 + qn], accumulate=False)
-            nisa.nc_matmul(st[:kn, j, :qn], k_sb[s][:, k0:k0 + kn], q_sb[s][:, q0:q0 + qn], accumulate=True)
-        nisa.activation(dst=pt[:kn, :len(g), :qn], op=nl.exp, data=st[:kn, :len(g), :qn], scale=scale)
+            if not on_dve:
+                nisa.nc_matmul(st[:kn, j, :qn], ident[:kn, :kn], bs[:kn, t, q0:q0 + qn], accumulate=False,
+                               is_stationary_onezero=onezero)
+            nisa.nc_matmul(st[:kn, j, :qn], k_sb[s][:, k0:k0 + kn], q_sb[s][:, q0:q0 + qn], accumulate=not on_dve)
+        src = st
+        if on_dve:
+            sf = sf_sb[state["ndve"] % 2]
+            state["ndve"] += 1
+            nisa.tensor_tensor(dst=sf[:kn, :len(g), :qn], data1=st[:kn, :len(g), :qn],
+                               data2=bs[:kn, g[0]:g[0] + len(g), q0:q0 + qn], op=nl.add)
+            src = sf
+        nisa.activation(dst=pt[:kn, :len(g), :qn], op=nl.exp, data=src[:kn, :len(g), :qn], scale=scale)
 
-    def pv(c):
+    def normalise_moving(bi, b, qi, ob):
+        q0, qn = qblks[qi]
+        op, r, w, lb = o_ps[ob], r_sb[ob], w_sb[ob], l_sb[ob]
+        nisa.tensor_scalar(dst=r[D:Da, :qn], data=op[D:Da, :qn], op0=nl.maximum, operand0=1e-30)
+        if norm == "dve":
+            nisa.reciprocal(dst=w[D:Da, :qn], data=r[D:Da, :qn])
+        else:
+            # 1 / l on GpSimd: y = rsqrt(l)^2, then one Newton step y (2 - l y) (rsqrt's approximation error squared)
+            nisa.activation(dst=w[D:Da, :qn], op=nl.rsqrt, data=r[D:Da, :qn], engine=nisa.gpsimd_engine)
+            nisa.tensor_tensor(dst=w[D:Da, :qn], data1=w[D:Da, :qn], data2=w[D:Da, :qn], op=nl.multiply,
+                               engine=nisa.gpsimd_engine)
+            nisa.tensor_tensor(dst=r[D:Da, :qn], data1=r[D:Da, :qn], data2=w[D:Da, :qn], op=nl.multiply,
+                               engine=nisa.gpsimd_engine)
+            nisa.tensor_scalar(dst=r[D:Da, :qn], data=r[D:Da, :qn], op0=nl.multiply, operand0=-1.0, op1=nl.add,
+                               operand1=2.0, engine=nisa.gpsimd_engine)
+            nisa.tensor_tensor(dst=w[D:Da, :qn], data1=w[D:Da, :qn], data2=r[D:Da, :qn], op=nl.multiply,
+                               engine=nisa.gpsimd_engine)
+        nisa.nc_stream_shuffle(src=w[D:Da, :qn], dst=lb[:, :qn], shuffle_mask=[0] * 32)
+        nisa.tensor_tensor(dst=o_sb[bi % 2][:, q0:q0 + qn], data1=op[0:D, :qn], data2=lb[:, :qn], op=nl.multiply)
+        if qi == len(qblks) - 1:
+            _dma(out[b], o_sb[bi % 2], dge)
+
+    def normalise_stationary(bi, b, qi, ob):
+        q0, qn = qblks[qi]
+        op, r, os_ = o_ps[ob], r_sb[ob], o_sb[bi % 2]
+        chunks = [(c0, min(PMAX, qn - c0)) for c0 in range(0, qn, PMAX)]
+        nfull = sum(1 for _, n in chunks if n == PMAX)
+        if nfull:
+            nisa.tensor_scalar(dst=r[:, 0:nfull], data=op[:, 0:nfull, D], op0=nl.maximum, operand0=1e-30)
+            nisa.reciprocal(dst=r[:, 0:nfull], data=r[:, 0:nfull])
+        if nfull < len(chunks):
+            n = chunks[-1][1]
+            nisa.tensor_scalar(dst=r[:n, nfull:nfull + 1], data=op[:n, nfull, D:Da], op0=nl.maximum, operand0=1e-30)
+            nisa.reciprocal(dst=r[:n, nfull:nfull + 1], data=r[:n, nfull:nfull + 1])
+        for ci, (c0, n) in enumerate(chunks):
+            cg = (q0 + c0) // PMAX
+            nisa.tensor_scalar(dst=os_[:n, cg, :], data=op[:n, ci, 0:D], op0=nl.multiply, operand0=r[:n, ci:ci + 1])
+        if qi == len(qblks) - 1:
+            for cg in range((J + PMAX - 1) // PMAX):
+                n = min(PMAX, J - cg * PMAX)
+                _dma(out[b, cg * PMAX:cg * PMAX + n, :], os_[:n, cg, :], dge)
+
+    def pv_job(c):
         bi, b, qi, gi = jobs[c]
         s = bi % nq
         q0, qn = qblks[qi]
@@ -158,16 +241,15 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, group=2, s_bufs=3, p_bufs
         op = o_ps[ob]
         for j, t in enumerate(groups[gi]):
             kn = ktiles[t][1]
-            nisa.nc_matmul(op[:, :qn], v_sb[s][:kn, t, :], pt[:kn, j, :qn], accumulate=(t > 0))
+            if moving:
+                nisa.nc_matmul(op[:, :qn], v_sb[s][:kn, t, :], pt[:kn, j, :qn], accumulate=(t > 0))
+            else:
+                for ci, c0 in enumerate(range(0, qn, PMAX)):
+                    n = min(PMAX, qn - c0)
+                    nisa.nc_matmul(op[:n, ci, :], pt[:kn, j, c0:c0 + n], v_sb[s][:kn, t, :], accumulate=(t > 0))
         if gi == len(groups) - 1:
-            r, lb = r_sb[ob], l_sb[ob]
-            nisa.tensor_scalar(dst=r[D:Da, :qn], data=op[D:Da, :qn], op0=nl.maximum, operand0=1e-30)
-            nisa.reciprocal(dst=r[D:Da, :qn], data=r[D:Da, :qn])
-            nisa.nc_stream_shuffle(src=r[D:Da, :qn], dst=lb[:, :qn], shuffle_mask=[0] * 32)
-            nisa.tensor_tensor(dst=o_sb[bi % 2][:, q0:q0 + qn], data1=op[0:D, :qn], data2=lb[:, :qn],
-                               op=nl.multiply)
+            (normalise_moving if moving else normalise_stationary)(bi, b, qi, ob)
             if qi == len(qblks) - 1:
-                _dma(oT[b], o_sb[bi % 2], dge)
                 load_qkv(bi + nq)                     # this batch's slot is free (in program order): prefetch
                 hi = heads.index(b // rows)
                 if c == head_last_job[hi]:
@@ -184,6 +266,6 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, group=2, s_bufs=3, p_bufs
         scores_and_exp(c)
         state["pending"].append(c)
         while len(state["pending"]) > lag:
-            pv(state["pending"].pop(0))
+            pv_job(state["pending"].pop(0))
     flush_until(len(jobs))
-    return oT
+    return out
