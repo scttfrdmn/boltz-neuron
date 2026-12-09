@@ -66,7 +66,7 @@ def test_impl_flag_default_v2_and_invalid(tri):
     assert K.IMPL == "cte" and K._use_v2(960, H, D) == (False, "BOLTZ_NEURON_K24_IMPL != v2")
     assert K._graph_fn(True, 416, H, D) is K._forward_fn and K._graph_fn(False, 960, H, D) is K._forward_fn_v2
     K = tri(BOLTZ_NEURON_K24_IMPL="v2")
-    assert K.IMPL == "v2" and K.V2_BIAS_DVE == 0.5 and K.V2_NORM == "pe"
+    assert K.IMPL == "v2" and K.V2_BIAS_DVE == 0.75 and K.V2_NORM == "pe"
     for start in (True, False):
         for n in (128, 416, 960, 1024):
             assert K._graph_fn(start, n, H, D) is K._forward_fn_k24v2
@@ -128,7 +128,7 @@ def test_bench_knobs_accept_v2():
     names = [c["name"] for c in B.build_matrix()]
     assert "K24_IMPL=v2" in names and "K24_IMPL=v2+K24_V2_BIAS_DVE=0" in names
     exp = B._expected({P + "IMPL": "v2"}, 960, True)
-    assert exp["impl"] == "v2" and exp["v2_norm"] == "pe" and exp["v2_bias_dve"] == 0.5
+    assert exp["impl"] == "v2" and exp["v2_norm"] == "pe" and exp["v2_bias_dve"] == 0.75
     assert B._expected({P + "IMPL": "v2"}, 1000, True)["impl"] == "cte"
     assert B._expected({}, 960, True)["impl"] == "cte"
 
@@ -228,7 +228,7 @@ def test_module_graph_with_emulated_kernel(tri):
                 e = B.errors(o, B.reference64(mod, z, mask), n - pad)
                 assert e["rel_l2"] < 0.02 and torch.isfinite(o).all(), (norm, node, n, pad, e)
                 assert sum(c["batch"] for c in emu.calls) == H * n and {c["norm"] for c in emu.calls} == {norm}
-                assert all(c["batch"] == H * 16 and c["bias_dve"] == 0.5 and c["dge"] == "none" for c in emu.calls)
+                assert all(c["batch"] == H * 16 and c["bias_dve"] == 0.75 and c["dge"] == "none" for c in emu.calls)
                 res = B.k24_call(K._res_wrap(K._forward_fn_k24v2), mod, z, mask)
                 assert (res - z - o).abs().max() < 1e-5
 

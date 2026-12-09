@@ -71,7 +71,7 @@ def bias_on_dve(c, frac):
 
 
 @nki.jit
-def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", bias_dve=0.0, group=2, s_bufs=None,
+def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", bias_dve=0.75, group=2, s_bufs=None,
                     p_bufs=3, o_bufs=2, lag=2, dge="none", onezero=False):
     """softmax(scale * (q k^T + biasT[h]^T) - m) v per batch. See the module docstring.
 

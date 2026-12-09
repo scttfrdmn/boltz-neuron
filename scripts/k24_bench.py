@@ -75,7 +75,7 @@ KNOBS = (
     Knob(P + "IMPL", "cte", ("cte", "v2"), ("v2",),
          note="softmax core: cte = vendored attention_cte; v2 = keys-on-partitions kernel (boltz_neuron/k24v2_kernel.py, "
               "no P^T transpose) for N % 32 == 0, N <= 2,048, D = 32, H = 4, else cte (tutorial #79)"),
-    Knob(P + "V2_BIAS_DVE", "0.5", ("0", "0.25", "0.3", "0.4", "0.5", "0.6", "0.75", "1"), ("0", "0.25", "0.75"),
+    Knob(P + "V2_BIAS_DVE", "0.75", ("0", "0.25", "0.3", "0.4", "0.5", "0.6", "0.7", "0.75", "0.8", "1"), ("0", "0.5", "1"),
          requires=((P + "IMPL", "v2"),),
          note="v2: fraction of score tiles whose bias the DVE adds (rest: identity matmul on the PE); only with IMPL=v2"),
     Knob(P + "V2_NORM", "pe", ("pe", "dve"), ("dve",), requires=((P + "IMPL", "v2"),),

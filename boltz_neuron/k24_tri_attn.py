@@ -56,9 +56,10 @@ IMPL = os.environ.get("BOLTZ_NEURON_K24_IMPL", "cte").strip().lower() or "cte"
 if IMPL not in ("cte", "v2"):
     raise ValueError(f"BOLTZ_NEURON_K24_IMPL={IMPL!r}: valid 'cte' (default) or 'v2'")
 # v2 kernel options (kernel kwargs, so in the compile cache key): BIAS_DVE = fraction of the score tiles whose bias
-# the Vector Engine adds (the rest: identity matmul on the PE); NORM = how O is normalised: "pe" = fp32 PE transposes
+# the Vector Engine adds (the rest: identity matmul on the PE; 0.75 = fastest in the compiler perf model at 416 and
+# within 1.3% of it at 960 tokens); NORM = how O is normalised: "pe" = fp32 PE transposes
 # to q-major O (per-partition 1/l), "dve" = O^T kept, single-partition DVE reciprocal + broadcast.
-V2_BIAS_DVE = float(os.environ.get("BOLTZ_NEURON_K24_V2_BIAS_DVE", "0.5"))
+V2_BIAS_DVE = float(os.environ.get("BOLTZ_NEURON_K24_V2_BIAS_DVE", "0.75"))
 V2_NORM = os.environ.get("BOLTZ_NEURON_K24_V2_NORM", "pe")
 
 _cte = None
