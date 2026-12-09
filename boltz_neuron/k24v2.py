@@ -78,30 +78,30 @@ def stabiliser(q, k, bias, key_ok, scale, o_margin=O_MARGIN, detail=False):
     return (m, m + o_margin) if detail else m
 
 
-def kernel_inputs(q, k, v, bias, key_ok, scale):
+def kernel_inputs(q, k, v, bias, key_ok, scale, exact=False):
     """Inputs of k24v2_attention from q, k, v [H, R, J, D] (head-major batch b = h * R + r) and bias [H, J, J] fp32
     (key mask folded in; bf16 values, as Boltz's bf16 triangle bias). Returns qT, kT [B, D, J], v [B, J, D], negm
-    [B, 1, J] (q dtype), biasT [H, J, J] bf16 (= bias^T, not divided by scale: the kernel multiplies by
-    bf16(1 / scale) in fp32)."""
+    [B, 1, J] (q dtype), biasT [H, J, J] bf16: (bias / scale)^T, or with exact (the kernel's bias_exact) bias^T, not
+    divided by scale (the kernel multiplies by bf16(1 / scale) in fp32)."""
     H, R, J, D = q.shape
     m = stabiliser(q, k, bias, key_ok, scale)
     negm = (-m / scale).to(q.dtype).reshape(H * R, 1, J)
     qT = q.transpose(-1, -2).reshape(H * R, D, J).contiguous()
     kT = k.transpose(-1, -2).reshape(H * R, D, J).contiguous()
-    biasT = bias.transpose(-1, -2).to(torch.bfloat16).contiguous()
+    biasT = (bias if exact else bias / scale).transpose(-1, -2).to(torch.bfloat16).contiguous()
     return qT, kT, v.reshape(H * R, J, D).contiguous(), negm.contiguous(), biasT
 
 
-def emulate(qT, kT, v, negm, biasT, scale=1.0, norm="pe", **kw):
-    """CPU stand-in for k24v2_attention with the kernel's arithmetic (fp32 PSUM, bias * bf16(1 / scale), bf16 P, the
-    stabiliser row in the contraction, guarded denominator). Returns o [B, J, D] (norm="pe") or oT [B, D, J]
+def emulate(qT, kT, v, negm, biasT, scale=1.0, norm="pe", bias_exact=False, **kw):
+    """CPU stand-in for k24v2_attention with the kernel's arithmetic (fp32 PSUM, bias_exact: bias * bf16(1 / scale),
+    bf16 P, the stabiliser row in the contraction, guarded denominator). Returns o [B, J, D] (norm="pe") or oT [B, D, J]
     (norm="dve"), q's dtype."""
     B, D, J = qT.shape
     H = biasT.shape[0]
     R = B // H
     f = torch.float32
     s = torch.einsum("bdk,bdq->bkq", kT.to(f), qT.to(f)) + negm.to(f)                       # [B, k, q]
-    s = s + biasT.to(f).repeat_interleave(R, 0) * bf16_round(1.0 / scale)
+    s = s + biasT.to(f).repeat_interleave(R, 0) * (bf16_round(1.0 / scale) if bias_exact else 1.0)
     p = torch.exp(scale * s).to(torch.bfloat16).to(f)
     num = torch.einsum("bkd,bkq->bdq", v.to(f), p)
     den = p.sum(1, keepdim=True).clamp(min=2.0 ** -115)
@@ -119,12 +119,13 @@ class Emulated:
         return self
 
     def __call__(self, qT, kT, v, negm, biasT, scale=1.0, norm="pe", bias_dve=0.75, dge="none", rowtile=False,
-                 **kw):
+                 bias_exact=False, **kw):
         B, D, J = qT.shape
         assert tuple(kT.shape) == (B, D, J) and tuple(v.shape) == (B, J, D) and tuple(negm.shape) == (B, 1, J)
         assert tuple(biasT.shape) == (biasT.shape[0], J, J) and biasT.dtype == torch.bfloat16 and B % 2 == 0
-        self.calls.append({"batch": B, "J": J, "norm": norm, "bias_dve": bias_dve, "dge": dge, "rowtile": rowtile})
-        return emulate(qT, kT, v, negm, biasT, scale=scale, norm=norm)
+        self.calls.append({"batch": B, "J": J, "norm": norm, "bias_dve": bias_dve, "dge": dge, "rowtile": rowtile,
+                           "bias_exact": bias_exact})
+        return emulate(qT, kT, v, negm, biasT, scale=scale, norm=norm, bias_exact=bias_exact)
 
 
 def reference(q, k, v, bias, scale):

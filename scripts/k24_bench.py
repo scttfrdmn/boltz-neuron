@@ -83,6 +83,9 @@ KNOBS = (
     Knob(P + "V2_NORM", "pe", ("pe", "dve"), ("dve",), requires=((P + "IMPL", "v2"),),
          note="v2: pe = fp32 PE transposes to q-major O, per-partition 1/l; dve = O^T, one-partition DVE reciprocal "
               "(slower at small N); only with IMPL=v2"),
+    Knob(P + "V2_BIAS", "scaled", ("scaled", "exact"), ("exact",), requires=((P + "IMPL", "v2"),),
+         note="v2: scaled = bf16(bias / scale) as cte; exact = the bf16 bias times bf16(1/scale) in fp32 in the "
+              "kernel (core error 3.5-7x lower in the simulator); only with IMPL=v2"),
     Knob(P + "V2_ROWTILE", "0", ("0", "1"), ("1",), requires=((P + "IMPL", "v2"),),
          note="v2: 1 = batches in pairs, their QK matmuls in the PE's two 64-row tiles (may run in parallel; perf "
               "model -3%); only with IMPL=v2"),
@@ -177,7 +180,7 @@ def validate(env):
                 warns.append(f"{short(knob)}={e[knob]} has no effect with K24_LAYOUT=v2 (v2 ignores it)")
     if env.get(P + "PT") and P + "PT_PE_MAX_N" in env:
         warns.append("K24_PT is set, so K24_PT_PE_MAX_N is ignored")
-    v2_only = (P + "V2_BIAS_DVE", P + "V2_NORM", P + "V2_ROWTILE")
+    v2_only = (P + "V2_BIAS_DVE", P + "V2_NORM", P + "V2_ROWTILE", P + "V2_BIAS")
     if e[P + "IMPL"] != "v2":
         for knob in v2_only:
             if knob in env:
@@ -484,7 +487,7 @@ def _effective(K, starting, J):
            "tpout": bool(K.TP_OUT) and lay == "v1", "bias": K.BIAS_PREC if lay == "v1" else "bf16",
            "split": K.SPLIT, "pt_pe_max_n": K._PT_PE_MAX_N, "lnc": K.LNC, **K._kernel_opts(J),
            "impl": "v2" if v2 else "cte", "v2_bias_dve": K.V2_BIAS_DVE, "v2_norm": K.V2_NORM,
-           "v2_rowtile": K.V2_ROWTILE}
+           "v2_rowtile": K.V2_ROWTILE, "v2_bias": K.V2_BIAS}
     cte = sys.modules.get("boltz_neuron.k24nkilib.core.attention.attention_cte")
     if cte is not None:
         eff.update(qk_rowtile=cte._K24_QK_ROWTILE, rowmax=cte._K24_ROWMAX, bias_mode=cte._K24_BIAS_MODE)
@@ -503,7 +506,8 @@ def _expected(env, J, starting):
         impl = "v2" if k24v2.supported(J, C_HIDDEN, HEADS, ic if J % ic == 0 else (32 if J % 32 == 0 else J))[0] \
             else "cte"
     return {"impl": impl, "v2_bias_dve": float(e[P + "V2_BIAS_DVE"]), "v2_norm": e[P + "V2_NORM"],
-            "v2_rowtile": e[P + "V2_ROWTILE"] == "1", "layout": lay, "i_chunk": int(e[P + "I_CHUNK"]),
+            "v2_rowtile": e[P + "V2_ROWTILE"] == "1", "v2_bias": e[P + "V2_BIAS"], "layout": lay,
+            "i_chunk": int(e[P + "I_CHUNK"]),
             "tpout": e[P + "TPOUT"] == "1" and lay == "v1",
             "bias": e[P + "BIAS"] if lay == "v1" else "bf16", "k24_dge": e[P + "DGE"], "k24_pt": pt,
             "qk_rowtile": e[P + "QK_ROWTILE"] == "1", "rowmax": e[P + "ROWMAX"], "bias_mode": e[P + "BIAS_MODE"]}

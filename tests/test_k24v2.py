@@ -15,7 +15,7 @@ from boltz_neuron import k24v2 as V  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 H, D = 4, 32
 V2_ENV = ("BOLTZ_NEURON_K24_IMPL", "BOLTZ_NEURON_K24_V2_BIAS_DVE", "BOLTZ_NEURON_K24_V2_NORM",
-          "BOLTZ_NEURON_K24_V2_ROWTILE")
+          "BOLTZ_NEURON_K24_V2_ROWTILE", "BOLTZ_NEURON_K24_V2_BIAS")
 
 
 @pytest.fixture
@@ -69,13 +69,17 @@ def test_impl_flag_default_v2_and_invalid(tri):
     assert K._graph_fn(True, 416, H, D) is K._forward_fn and K._graph_fn(False, 960, H, D) is K._forward_fn_v2
     K = tri(BOLTZ_NEURON_K24_IMPL="v2")
     assert K.IMPL == "v2" and K.V2_BIAS_DVE == 0.75 and K.V2_NORM == "pe" and K.V2_ROWTILE is False
+    assert K.V2_BIAS == "scaled"
     for start in (True, False):
         for n in (128, 416, 960, 1024):
             assert K._graph_fn(start, n, H, D) is K._forward_fn_k24v2
     assert K.CALLS["v2_unsupported"] == 0
     K = tri(BOLTZ_NEURON_K24_IMPL=" V2 ", BOLTZ_NEURON_K24_V2_BIAS_DVE="0.25", BOLTZ_NEURON_K24_V2_NORM="dve",
-            BOLTZ_NEURON_K24_V2_ROWTILE="1")
+            BOLTZ_NEURON_K24_V2_ROWTILE="1", BOLTZ_NEURON_K24_V2_BIAS="exact")
     assert K.IMPL == "v2" and K.V2_BIAS_DVE == 0.25 and K.V2_NORM == "dve" and K.V2_ROWTILE is True
+    assert K.V2_BIAS == "exact"
+    with pytest.raises(ValueError, match="BOLTZ_NEURON_K24_V2_BIAS"):
+        tri(BOLTZ_NEURON_K24_IMPL="v2", BOLTZ_NEURON_K24_V2_BIAS="hilo")
     with pytest.raises(ValueError, match="BOLTZ_NEURON_K24_IMPL"):
         tri(BOLTZ_NEURON_K24_IMPL="v3")
 
@@ -128,12 +132,15 @@ def test_bench_knobs_accept_v2():
     assert any("no effect without K24_IMPL=v2" in w for w in B.validate({P + "V2_BIAS_DVE": "0.25"})[1])
     assert any("no effect without K24_IMPL=v2" in w for w in B.validate({P + "V2_ROWTILE": "1"})[1])
     assert B.validate({P + "IMPL": "v2", P + "V2_ROWTILE": "1"}) == ([], [])
+    assert B.validate({P + "IMPL": "v2", P + "V2_BIAS": "exact"}) == ([], [])
+    assert any("valid" in e for e in B.validate({P + "IMPL": "v2", P + "V2_BIAS": "hilo"})[0])
     assert any("only for shapes v2 does not support" in w
                for w in B.validate({P + "IMPL": "v2", P + "PT": "pe"})[1])
     names = [c["name"] for c in B.build_matrix()]
     assert "K24_IMPL=v2" in names and "K24_IMPL=v2+K24_V2_BIAS_DVE=0" in names
     exp = B._expected({P + "IMPL": "v2"}, 960, True)
     assert exp["impl"] == "v2" and exp["v2_norm"] == "pe" and exp["v2_bias_dve"] == 0.75 and not exp["v2_rowtile"]
+    assert exp["v2_bias"] == "scaled"
     assert B._expected({P + "IMPL": "v2"}, 1000, True)["impl"] == "cte"
     assert B._expected({}, 960, True)["impl"] == "cte"
 
@@ -182,15 +189,17 @@ def test_stabiliser_masks_and_floor():
 @pytest.mark.parametrize("J", [128, 256, 416])
 @pytest.mark.parametrize("kind", ["normal", "stress"])
 @pytest.mark.parametrize("norm", ["pe", "dve"])
-def test_emulated_kernel_matches_fp64(J, kind, norm):
+@pytest.mark.parametrize("exact", [False, True])
+def test_emulated_kernel_matches_fp64(J, kind, norm, exact):
     q, k, v, bias, key_ok = case(J, kind=kind, seed=J)
     scale = 1.0 / math.sqrt(D)
-    o = V.emulate(*V.kernel_inputs(q, k, v, bias, key_ok, scale), scale=scale, norm=norm)
+    o = V.emulate(*V.kernel_inputs(q, k, v, bias, key_ok, scale, exact=exact), scale=scale, norm=norm,
+                  bias_exact=exact)
     o = o.view(H, 2, J, D) if norm == "pe" else o.view(H, 2, D, J).transpose(-1, -2)
     ref = V.reference(q, k, v, bias, scale)
-    # the bias enters unrounded (bf16 bias x bf16(1/scale) in fp32): ~ the bf16 output rounding (0.0017), where
-    # rounding bias / scale to bf16 (the current kernel) gives 0.006-0.011 on these inputs
-    assert rel(o, ref) < 0.005 and torch.isfinite(o).all()
+    # exact: the bias enters unrounded (bf16 bias x bf16(1/scale) in fp32): ~ the bf16 output rounding (0.0017);
+    # rounding bias / scale to bf16 (scaled, as the current kernel) gives 0.006-0.011 on these inputs
+    assert rel(o, ref) < (0.005 if exact else 0.02) and torch.isfinite(o).all()
 
 
 def test_bf16_round():
@@ -230,9 +239,9 @@ def test_module_graph_with_emulated_kernel(tri):
     B = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(B)
     torch.set_grad_enabled(False)
-    for norm, rt in (("pe", "0"), ("dve", "1")):
+    for norm, rt, bm in (("pe", "0", "scaled"), ("dve", "1", "exact"), ("pe", "0", "exact")):
         K = tri(BOLTZ_NEURON_K24_IMPL="v2", BOLTZ_NEURON_K24_V2_NORM=norm, BOLTZ_NEURON_K24_I_CHUNK="16",
-                BOLTZ_NEURON_K24_V2_ROWTILE=rt)
+                BOLTZ_NEURON_K24_V2_ROWTILE=rt, BOLTZ_NEURON_K24_V2_BIAS=bm)
         emu = V.Emulated()
         K._kernel_v2 = lambda: emu
         for i, node in enumerate(B.NODES):
@@ -242,10 +251,10 @@ def test_module_graph_with_emulated_kernel(tri):
                 emu.calls.clear()
                 o = B.k24_call(K._forward_fn_k24v2, mod, z, mask)
                 e = B.errors(o, B.reference64(mod, z, mask), n - pad)
-                assert e["rel_l2"] < 0.02 and torch.isfinite(o).all(), (norm, node, n, pad, e)
+                assert e["rel_l2"] < 0.02 and torch.isfinite(o).all(), (norm, bm, node, n, pad, e)
                 assert sum(c["batch"] for c in emu.calls) == H * n and {c["norm"] for c in emu.calls} == {norm}
                 assert all(c["batch"] == H * 16 and c["bias_dve"] == 0.75 and c["dge"] == "none"
-                           and c["rowtile"] is (rt == "1") for c in emu.calls)
+                           and c["rowtile"] is (rt == "1") and c["bias_exact"] is (bm == "exact") for c in emu.calls)
                 res = B.k24_call(K._res_wrap(K._forward_fn_k24v2), mod, z, mask)
                 assert (res - z - o).abs().max() < 1e-5
 
@@ -253,7 +262,7 @@ def test_module_graph_with_emulated_kernel(tri):
 # --------------------------------------------------------------------------------- NKI simulator (if present)
 
 @pytest.mark.parametrize("J", [128, 416])
-@pytest.mark.parametrize("kw", [{}, {"rowtile": True, "norm": "dve"}])
+@pytest.mark.parametrize("kw", [{}, {"rowtile": True, "norm": "dve"}, {"bias_exact": True, "bias_dve": 0.5}])
 def test_simulator_matches_emulation(J, kw, monkeypatch):
     nki = pytest.importorskip("nki")
     monkeypatch.setenv("NEURON_LOGICAL_NC_CONFIG", "2")
@@ -261,9 +270,9 @@ def test_simulator_matches_emulation(J, kw, monkeypatch):
     for kind in ("normal", "stress", "allmask"):
         q, k, v, bias, key_ok = case(J, kind=kind, seed=7)
         scale = 1.0 / math.sqrt(D)
-        args = V.kernel_inputs(q, k, v, bias, key_ok, scale)
+        args = V.kernel_inputs(q, k, v, bias, key_ok, scale, exact=kw.get("bias_exact", False))
         o = nki.simulate(k24v2_attention)(*args, scale=scale, **kw)
-        emu = V.emulate(*args, scale=scale, norm=kw.get("norm", "pe"))
+        emu = V.emulate(*args, scale=scale, norm=kw.get("norm", "pe"), bias_exact=kw.get("bias_exact", False))
         assert torch.isfinite(o).all()
         if kind == "allmask":
             assert o.abs().max() == 0

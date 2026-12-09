@@ -62,6 +62,11 @@ if IMPL not in ("cte", "v2"):
 V2_BIAS_DVE = float(os.environ.get("BOLTZ_NEURON_K24_V2_BIAS_DVE", "0.75"))
 V2_NORM = os.environ.get("BOLTZ_NEURON_K24_V2_NORM", "pe")
 V2_ROWTILE = os.environ.get("BOLTZ_NEURON_K24_V2_ROWTILE", "0") == "1"   # QK matmuls of batch pairs in 64-row PE tiles
+# BIAS: scaled = bias / scale rounded to bf16 (as the current kernel); exact = the bf16 bias as is, times bf16(1/scale)
+# in fp32 inside the kernel (attention-core error 3.5-7x lower in the simulator; perf model +4-8%)
+V2_BIAS = os.environ.get("BOLTZ_NEURON_K24_V2_BIAS", "scaled").strip().lower() or "scaled"
+if V2_BIAS not in ("scaled", "exact"):
+    raise ValueError(f"BOLTZ_NEURON_K24_V2_BIAS={V2_BIAS!r}: valid 'scaled' (default) or 'exact'")
 
 _cte = None
 _v2 = None
@@ -224,9 +229,9 @@ def _forward_fn_k24v2(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
                       D: int):
     """K-24 v2 graph (BOLTZ_NEURON_K24_IMPL=v2): the projections straight into the v2 kernel's layouts
     (q^T, k^T [nc, H, ic, D, J], v [nc, H, ic, J, D]), the stabiliser m (k24v2.stabiliser_from_norms, O(B J D)),
-    the bias transposed once per call (biasT [H, k, q] bf16, not divided by scale), and the gate / output projection
-    on the kernel's output layout (V2_NORM=pe: o [nc, H, ic, J, D] as _forward_fn_v2; dve: O^T [nc, H, ic, D, J]).
-    Same math as _forward_fn; padded rows -> uniform average of v, as there."""
+    the bias transposed once per call (biasT [H, k, q] bf16; V2_BIAS=exact: not divided by scale), and the gate /
+    output projection on the kernel's output layout (V2_NORM=pe: o [nc, H, ic, J, D] as _forward_fn_v2; dve: O^T
+    [nc, H, ic, D, J]). Same math as _forward_fn; padded rows -> uniform average of v, as there."""
     if not starting:
         x = x.transpose(-2, -3)
         mask = mask.transpose(-1, -2)
@@ -243,7 +248,8 @@ def _forward_fn_k24v2(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
     kbias = inf * (key_ok.float() - 1.0)                                 # key mask, folded into the bias
     scale = 1.0 / math.sqrt(D)
     bmax = (tri.float() + kbias[None, :, None]).amax(1).transpose(0, 1)  # [H, q]: max over keys of bias[h, q, :]
-    biasT = (tri.permute(2, 1, 0).float() + kbias[None, :, None]).to(torch.bfloat16)  # [H, k, q], exact: tri is bf16
+    biasT = tri.permute(2, 1, 0).float() + kbias[None, :, None]                          # [H, k, q]
+    biasT = (biasT if V2_BIAS == "exact" else biasT / scale).to(torch.bfloat16)          # exact: tri is bf16
     qT = torch.einsum("cijk,hdk->chidj", xc, w_q.view(H, D, C))          # [nc, H, ic, D, J]
     kT = torch.einsum("cijk,hdk->chidj", xc, w_k.view(H, D, C))
     v = torch.einsum("cijk,hdk->chijd", xc, w_v.view(H, D, C))           # [nc, H, ic, J, D]
@@ -258,7 +264,7 @@ def _forward_fn_k24v2(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
     for c in range(nc):
         o = kern(qT[c].reshape(H * ic, D, J), kT[c].reshape(H * ic, D, J), v[c].reshape(H * ic, J, D),
                  negm[c].reshape(H * ic, 1, J), biasT, scale=scale, norm=V2_NORM, bias_dve=V2_BIAS_DVE, dge=dge,
-                 rowtile=V2_ROWTILE)
+                 rowtile=V2_ROWTILE, bias_exact=V2_BIAS == "exact")
         outs.append(o.view(1, H, ic, J, D) if tp else o.view(1, H, ic, D, J))
     o = torch.cat(outs, 0) if nc > 1 else outs[0]                         # [nc, H, ic, J, D] (O^T: .., D, J)
     rr = real_rows.view(nc, 1, ic, 1, 1)

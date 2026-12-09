@@ -57,12 +57,13 @@ def errs(o, ref, rows_ok=None):
 def run_v2(q, k, v, bias, key_ok, scale, **kw):
     import nki
     from boltz_neuron.k24v2_kernel import k24v2_attention
-    qT, kT, vb, negm, biasT = V.kernel_inputs(q, k, v, bias, key_ok, scale)
+    ex = bool(kw.get("bias_exact", False))
+    qT, kT, vb, negm, biasT = V.kernel_inputs(q, k, v, bias, key_ok, scale, exact=ex)
     t = time.time()
     o = nki.simulate(k24v2_attention)(qT, kT, vb, negm, biasT, scale=scale, **kw)
     dt = time.time() - t
     Hh, R, J, Dd = q.shape
-    emu = V.emulate(qT, kT, vb, negm, biasT, scale=scale, norm="dve")
+    emu = V.emulate(qT, kT, vb, negm, biasT, scale=scale, norm="dve", bias_exact=ex)
     o = o.reshape(Hh, R, J, Dd) if kw.get("norm", "pe") == "pe" else o.reshape(Hh, R, Dd, J).transpose(-1, -2)
     return o, dt, emu.reshape(Hh, R, Dd, J).transpose(-1, -2)
 

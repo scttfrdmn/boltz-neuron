@@ -12,10 +12,11 @@ b = h * rows + i; bias_heads = H) and per key tile kt (<= 128 keys, on partition
     norm="dve": O^T[d, q] = O'^T[d, q] / max(O'^T[D, q], 2^-115)   DVE on the one-partition denominator row,
                broadcast to partitions 0..D-1 with nc_stream_shuffle; oT [B, D, J]
 
-with c = bf16(1 / scale) (exact products in the fp32 PSUM), so the bf16 bias is used as given: rounding bias / scale
-to bf16 instead (the current kernel) is the largest error term (simulator rel-L2 vs fp64 0.0073 -> 0.0021 at 416).
-The bias enters as c * scale * bias = (1 - 1.1e-4) * bias for D = 32. There is no row max (the per-q stabiliser m
-enters through the extra contraction row; the caller guarantees
+with c = 1 and biasT = bf16(bias / scale) (bias_exact=False, the default, as the current kernel), or c = bf16(1 / scale)
+and biasT = bias (bias_exact=True: exact products in the fp32 PSUM, so Boltz's bf16 bias is used as given; the bias
+enters as c * scale * bias = (1 - 1.1e-4) * bias for D = 32). Rounding bias / scale to bf16 is the kernel's largest
+error term: simulator rel-L2 vs fp64 0.0073 -> 0.0021 at 416 tokens with bias_exact. There is no row max (the per-q
+stabiliser m enters through the extra contraction row; the caller guarantees
 m >= max_k(scale * q.k + bias) - 64, see k24v2.stabiliser), no partition reduction and no transpose of P.
 
 NeuronCore-v3 rules relied on (nki 0.8 nisa.nc_matmul docstring):
@@ -28,7 +29,8 @@ NeuronCore-v3 rules relied on (nki 0.8 nisa.nc_matmul docstring):
     (start 0/32/64/96), so the denominator row at partition D = 32 broadcasts to partitions 0..31 in one instruction.
 
 Inputs (DRAM): qT, kT [B, D, J] (bf16), v [B, J, D], negm [B, 1, J] (= -m / scale, same dtype as q),
-biasT [H, J, J] bf16 (= bias^T: biasT[h, k, q], key mask folded in). Output (q dtype): o [B, J, D]
+biasT [H, J, J] bf16 (= (bias / scale)^T, or bias^T with bias_exact: biasT[h, k, q], key mask folded in).
+Output (q dtype): o [B, J, D]
 (norm="pe", the current kernel's layout) or oT [B, D, J] (norm="dve").
 """
 import struct
@@ -89,7 +91,7 @@ def _tile(n):
 
 @nki.jit
 def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", bias_dve=0.75, group=2, s_bufs=None,
-                    p_bufs=3, o_bufs=2, lag=2, dge="none", rowtile=False):
+                    p_bufs=3, o_bufs=2, lag=2, dge="none", rowtile=False, bias_exact=False):
     """softmax(scale * (q k^T + biasT[h]^T) - m) v per batch. See the module docstring.
 
     PV: P^T is the moving operand (<= 512 q columns), V' = [V | 1] stationary [keys, 33]; O'^T and the denominator
@@ -104,6 +106,8 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", b
     bias_dve: fraction of (key-tile group, q block) jobs whose bias is added by the Vector Engine while evicting
       the scores (c * bias + PSUM -> fp32 SBUF, then ACT exp from SBUF) instead of the identity matmul: moves PE work
       to the DVE.
+    bias_exact: biasT is bias^T (not divided by scale); the identity matmul uses bf16(1 / scale) * I and the DVE adds
+      bf16(1 / scale) * bias (scalar_tensor_tensor, ~20% slower than the plain add in the perf model).
     rowtile: process batches in pairs, the second one's [K | 1] / [Q | -m/scale] at SBUF partitions 64..96, and run
       the two QK matmuls (contraction 33 <= 64 rows) in the PE's two 64-row tiles (nc_matmul tiling mode,
       tile_position (0, 0) and (64, 0)), which may execute in parallel (compiler perf model: -2.5% at 416 and 960).
@@ -133,10 +137,12 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", b
     PB = 64 if rowtile else 0
     assert Da <= 64 or not rowtile
 
-    coef = bf16_round(1.0 / scale)                   # bias multiplier in S units (exact in bf16)
-    ident = nl.shared_identity_matrix(PMAX, dtype=nl.bfloat16)
-    identc = nl.ndarray((PMAX, PMAX), dtype=nl.bfloat16, buffer=nl.sbuf)
-    nisa.tensor_scalar(dst=identc, data=ident, op0=nl.multiply, operand0=coef)
+    coef = bf16_round(1.0 / scale) if bias_exact else 1.0      # bias multiplier in S units (exact in bf16)
+    identc = nl.shared_identity_matrix(PMAX, dtype=nl.bfloat16)
+    if bias_exact:
+        ident = identc
+        identc = nl.ndarray((PMAX, PMAX), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=identc, data=ident, op0=nl.multiply, operand0=coef)
     nj = nqb * len(groups)                            # jobs (q block x key-tile group) per batch
     lag = lag * pair
     nq = 2 + (lag - 1) // (nj * pair)                 # q/k slots: a prefetch never waits on the pipeline lag
@@ -252,8 +258,12 @@ def k24v2_attention(qT, kT, v, negm, biasT, scale=1.0, norm="pe", evict="act", b
             if x["dve"]:
                 sf = sf_sb[state["ndve"] % 2]
                 state["ndve"] += 1
-                nisa.scalar_tensor_tensor(dst=sf[:kn, :len(g), :qn], data=x["bs"][:kn, g[0]:g[0] + len(g), q0:q0 + qn],
-                                          op0=nl.multiply, operand0=coef, op1=nl.add, operand1=st[:kn, :len(g), :qn])
+                bsl = x["bs"][:kn, g[0]:g[0] + len(g), q0:q0 + qn]
+                if bias_exact:
+                    nisa.scalar_tensor_tensor(dst=sf[:kn, :len(g), :qn], data=bsl, op0=nl.multiply, operand0=coef,
+                                              op1=nl.add, operand1=st[:kn, :len(g), :qn])
+                else:
+                    nisa.tensor_tensor(dst=sf[:kn, :len(g), :qn], data1=st[:kn, :len(g), :qn], data2=bsl, op=nl.add)
                 src = sf
             nisa.activation(dst=pt[:kn, :len(g), :qn], op=nl.exp, data=src[:kn, :len(g), :qn], scale=scale)
 
