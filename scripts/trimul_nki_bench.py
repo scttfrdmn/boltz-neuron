@@ -13,6 +13,9 @@ Phases:
   python scripts/trimul_nki_bench.py --phase kernels --n 416 960
   python scripts/trimul_nki_bench.py --phase graphs --n 416 960
   python scripts/trimul_nki_bench.py --phase bench --n 416 960 --modes stock nki nki_fused --out trimul_nki.jsonl
+  python scripts/trimul_nki_bench.py --phase bench --n 960 --modes nki_fused --tail nki --graphs tailpro --out ...
+                                      # the NKI prologue inside _tail_plus_pro too (BOLTZ_NEURON_TRIMUL_NKI_TAIL=nki)
+The XLAYER trunk runs one tailpro + one mid + one epires per layer: their sum is the glue per layer.
   python scripts/trimul_nki_bench.py --phase bench --n 64 --device cpu --no-preamble --graphs pro mid epires
                                       # off device: the error plumbing (CPU bf16 stock chain vs fp32: ~5e-3)
 Environment as the port's trn2 runs: NEURON_PLATFORM_TARGET_OVERRIDE=trn2 NEURON_LOGICAL_NC_CONFIG=2 (off device also
@@ -175,7 +178,7 @@ def worker(a):
     P = sys.modules.get("patches", P0)          # the copy the preamble applied (top-level `patches`), if any
     from boltz_neuron import sp_trimul_nki as T
     if a.mode != "stock":
-        T.install(mid="fused" if a.mode == "nki_fused" else "split")
+        T.install(mid="fused" if a.mode == "nki_fused" else "split", tail=a.tail)
     dev = torch.device(a.device)
     sync = _sync(torch) if a.phase == "bench" and a.device != "cpu" else (lambda: None)
     lay32, wsrc = _weights(torch, a.layer, a.seed)
@@ -186,7 +189,8 @@ def worker(a):
             z, pm, tok, s = (t.to(torch.bfloat16).to(dev) for t in (z32, pm32, tok32, s32))
             calls, chain_fns = _graph_calls(P, torch, n, dev, lay, z, pm, tok, s)
             for name in a.graphs:
-                row = {"phase": a.phase, "mode": a.mode, "graph": name, "N": n, "pad": a.pad, "weights": wsrc}
+                row = {"phase": a.phase, "mode": a.mode, "graph": name, "N": n, "pad": a.pad, "weights": wsrc,
+                       "tail": a.tail if a.mode != "stock" else None}
                 try:
                     t = time.perf_counter()
                     calls[name]()
@@ -240,6 +244,8 @@ def phase_spawn(a):
     for mode in a.modes:
         for ns in ([[n] for n in a.n] if a.phase == "graphs" else [a.n]):
             jobs.append((mode, ns))
+    if a.workdir:
+        os.makedirs(a.workdir, exist_ok=True)      # mkdtemp needs the parent (window 10.5: every step failed in 1 s)
     for mode, ns in jobs:
         env = dict(os.environ)
         cache = tempfile.mkdtemp(prefix=f"neff_{mode}_{'_'.join(map(str, ns))}_", dir=a.workdir)
@@ -249,10 +255,11 @@ def phase_spawn(a):
             for k, v in (("BOLTZ_NEURON_AOT_CACHE", "0"), ("TORCHINDUCTOR_AUTOGRAD_CACHE", "0"),
                          ("TORCHINDUCTOR_FX_GRAPH_CACHE", "0"), ("NKI_ENABLE_TRACE_CACHE", "0")):
                 env.setdefault(k, v)
-        env.pop("BOLTZ_NEURON_TRIMUL_NKI", None)          # the worker installs the feature itself (--mode)
+        env.pop("BOLTZ_NEURON_TRIMUL_NKI", None)          # the worker installs the feature itself (--mode, --tail)
+        env.pop("BOLTZ_NEURON_TRIMUL_NKI_TAIL", None)
         cmd = [sys.executable, os.path.abspath(__file__), "--worker", "--phase", a.phase, "--mode", mode,
                "--n", *map(str, ns), "--graphs", *a.graphs, "--pad", str(a.pad), "--layer", str(a.layer),
-               "--reps", str(a.reps), "--warmup", str(a.warmup), "--seed", str(a.seed)]
+               "--reps", str(a.reps), "--warmup", str(a.warmup), "--seed", str(a.seed), "--tail", a.tail]
         if a.no_preamble:
             cmd.append("--no-preamble")
         cmd += ["--device", a.device]
@@ -281,6 +288,8 @@ def main():
     ap.add_argument("--reps", type=int, default=20)
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--tail", choices=("stock", "nki"), default="stock",
+                    help="NKI modes: the prologue inside _tail_plus_pro (BOLTZ_NEURON_TRIMUL_NKI_TAIL)")
     ap.add_argument("--timeout", type=int, default=7200)
     ap.add_argument("--workdir", default=None, help="parent of the NEFF caches / kernel artifacts (default: TMPDIR)")
     ap.add_argument("--out", default=None, help="append the JSON lines here")

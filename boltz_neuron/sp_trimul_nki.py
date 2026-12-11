@@ -69,9 +69,25 @@ GpSimd (idle) made it worse in the model (Pool ~5-10x slower per bf16 tile op: p
 pair count (x5.3) to N = 960: prologue ~4.3 ms, split `_tm_mid` ~7.8 ms in the model (~3x the HBM floor), before
 its optimism.
 
-Not yet validated on a device. Remaining for a trn2 window: time per call at N = 416 / 960 against the stock graphs
-(bench phase, device profile of graphs #3 and #4), split vs fused `_tm_mid`, module error against fp32 on real
-weights (as K-28), and the calibrated/3 accuracy gate on the 20 targets.
+On a device (trn2.3xlarge, SDK 2.34, LNC=2, one core; window 10.5 extra time 2026-12-10, tutorial #80; ms per call,
+scripts/trimul_nki_bench.py --phase bench, real layer-0 weights):
+    N    mode       pro    mid    epires  tailpro   pair-chain update rel-L2 vs fp32
+    416  stock      2.55   4.30   1.90    5.08      6.94e-3
+    416  nki        1.81   3.21   1.27    5.32      7.44e-3
+    416  nki_fused  1.81   3.33   1.26    5.31      7.44e-3
+    960  stock     10.91  19.43   7.20   23.98      6.55e-3
+    960  nki        8.69  15.88   5.85   28.39      6.99e-3
+    960  nki_fused  8.67  16.51   5.84   28.37      6.99e-3
+The kernels are ~2x the model above, and `_tail_plus_pro` gets SLOWER with the NKI prologue inside it (+4.4 ms at
+N = 960: the stock graph fuses the layer tail with the prologue's LayerNorm; with a custom call in the middle the tail's
+z goes to HBM and the graph pipelines worse). The XLAYER trunk runs one `_tail_plus_pro`, one `_tm_mid` and one
+`_tm_epilogue_res` per layer, so with the NKI prologue inside `_tail_plus_pro` the glue per layer was 50.6 -> 50.7 ms
+at N = 960 (20-target rows: 1.000x the tuned row; T1061 +0.8 %). Hence BOLTZ_NEURON_TRIMUL_NKI_TAIL:
+    stock (default)  `_tail_plus_pro` keeps the previous prologue (stock, or TRIMUL_LAYOUT's) inside its graph; the
+                     kernels run in `_tm_prologue` (first layer), `_tm_mid` and `_tm_epilogue_res`. Expected from the
+                     table: 50.6 -> 46.3 ms per layer at N = 960 (fused mid; 45.7 split), 11.3 -> 9.7 ms at N = 416.
+    nki              the NKI prologue inside `_tail_plus_pro` as well (the 2026-12-10 behaviour).
+Read once, at install.
 
 Dispatch: the replaced graph functions run the kernels only for neuron tensors with B = 1, bf16 inputs and
 weights, c = D = 128 and N*N a multiple of 128; anything else (CPU tensors, fp32, other shapes) runs the function
@@ -91,6 +107,8 @@ from boltz_neuron.sp_tuning import register
 _CACHES = ("_TM_COMPILED", "_XLAYER_COMPILED", "_MSA_COMPILED")
 _SLOTS = ("_tm_prologue", "_tm_epilogue", "_tm_epilogue_res", "_tm_mid")
 _ORIG = "_sp_trimul_nki_orig"
+_TAIL = "_tail_plus_pro"        # the XLAYER graph: layer tail + the next trimul_out prologue (patches.py K-52)
+TAIL_MODES = ("stock", "nki")
 C_SUPPORTED = 128
 
 # Kernel provider: name -> callable taking the kernels' flat tensors, set by install(): LNC-indexed wrap_nki callers
@@ -179,6 +197,18 @@ def make_slots(orig, mid="split"):
             "_tm_mid": tm_mid}
 
 
+def make_tail_plus_pro(mod, prologue):
+    """`_tail_plus_pro` of patches module `mod` with `prologue` in place of the module's (global) `_tm_prologue`:
+    the same graph as stock's (patches.py K-52) when `prologue` is the function NKI replaced."""
+
+    def tail_plus_pro(s, z, mask, pm, w_tail, w_pro):
+        s2, z2 = mod._layer_tail(w_tail, s, z, mask)
+        xn, a, b = prologue(z2, pm, *w_pro)
+        return s2, z2, xn, a, b
+
+    return tail_plus_pro
+
+
 def _patch_modules():
     mods = []
     for name in ("patches", "boltz_neuron.patches"):
@@ -191,12 +221,15 @@ def _patch_modules():
     return mods
 
 
-def install(kernels=None, mid="split"):
+def install(kernels=None, mid="split", tail="stock"):
     """Replace the four trimul graph functions in every loaded patches copy; return how many copies were patched.
     `kernels`: name -> callable (default: the NKI kernels at this process's LNC; ImportError without the SDK).
-    `mid`: how `_tm_mid` runs (make_slots)."""
+    `mid`: how `_tm_mid` runs (make_slots). `tail`: "stock" = `_tail_plus_pro` keeps the previous prologue inside
+    its graph (faster on the device, see the module docstring); "nki" = the NKI prologue there too."""
     if mid not in MID_MODES:
         raise ValueError(f"mid={mid!r}: one of {MID_MODES}")
+    if tail not in TAIL_MODES:
+        raise ValueError(f"tail={tail!r}: one of {TAIL_MODES}")
     if kernels is None:
         kernels = _nki_kernels(int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2") or "2"))
     KERNELS.clear()
@@ -205,9 +238,13 @@ def install(kernels=None, mid="split"):
     for mod in _patch_modules():
         if getattr(mod, _ORIG, None) is None:
             orig = {s: getattr(mod, s) for s in _SLOTS}
+            if tail == "stock" and hasattr(mod, _TAIL):
+                orig[_TAIL] = getattr(mod, _TAIL)
             setattr(mod, _ORIG, orig)
             for s, fn in make_slots(orig, mid).items():
                 setattr(mod, s, fn)
+            if _TAIL in orig:
+                setattr(mod, _TAIL, make_tail_plus_pro(mod, orig["_tm_prologue"]))
             for c in _CACHES:
                 getattr(mod, c, {}).clear()
         n += 1
@@ -235,7 +272,8 @@ def uninstall():
           "split trimul glue (prologue, epilogue, _tm_mid) as NKI kernels: one HBM read/write per tensor", order=1)
 def _install(value: str) -> str:
     mid = "fused" if value.strip().lower() == "fused" else "split"
-    n = install(mid=mid)
-    return (f"split trimul prologue/epilogue/_tm_mid -> NKI kernels (_tm_mid {mid}; "
+    tail = os.environ.get("BOLTZ_NEURON_TRIMUL_NKI_TAIL", "stock").strip().lower() or "stock"
+    n = install(mid=mid, tail=tail)
+    return (f"split trimul prologue/epilogue/_tm_mid -> NKI kernels (_tm_mid {mid}; _tail_plus_pro prologue {tail}; "
             f"LNC={os.environ.get('NEURON_LOGICAL_NC_CONFIG', '2')}; neuron bf16 c=128 only, else the previous path; "
             f"{n} patches module(s))")
