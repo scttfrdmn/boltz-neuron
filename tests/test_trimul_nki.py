@@ -228,8 +228,7 @@ def test_unsupported_falls_back(clean, emulated):
     assert emulated == {}
 
 
-@pytest.mark.parametrize("n", (32, 64))
-def test_tail_plus_pro_and_msa_graph_use_kernel_prologue(n, clean, emulated):
+def _tail_case(n):
     from boltz.model.layers.pairformer import PairformerLayer
 
     g, z, mask2 = _inputs(n, torch.float32)
@@ -239,13 +238,60 @@ def test_tail_plus_pro_and_msa_graph_use_kernel_prologue(n, clean, emulated):
     zb, mb = z.bfloat16(), mask2.bfloat16()
     smask = mb[0, 0].clone()[None]
     w_pro, _ = _tm_weights(g, torch.bfloat16)
+    return s, zb, smask, mb, lay, w_pro
+
+
+@pytest.mark.parametrize("tail,calls", (("stock", {}), ("nki", {"trimul_prologue": 1})))
+@pytest.mark.parametrize("n", (32, 64))
+def test_tail_plus_pro_prologue_by_tail_mode(n, tail, calls, clean, monkeypatch):
+    """tail=stock (default): `_tail_plus_pro` keeps the replaced prologue inside its graph (device: the NKI prologue
+    there made the graph 4.4 ms slower at N = 960); tail=nki: the kernel prologue. Same values either way."""
+    seen = {}
+    monkeypatch.setattr(T, "_DEVICE_TYPES", ("cpu",))
+    stock_tpp = P._tail_plus_pro
+    T.install(kernels=emulated_kernels(dict(clean), seen), tail=tail)
+    assert (P._tail_plus_pro is stock_tpp) == (tail == "nki")
+    args = _tail_case(n)
     with torch.no_grad():
-        new = P._tail_plus_pro(s, zb, smask, mb, lay, w_pro)
+        new = P._tail_plus_pro(*args)
         T.uninstall()
-        ref = P._tail_plus_pro(s, zb, smask, mb, lay, w_pro)
+        assert P._tail_plus_pro is stock_tpp
+        ref = P._tail_plus_pro(*args)
     for r, x in zip(ref, new):
         assert torch.equal(r, x)
+    assert seen == calls
+
+
+def test_tail_mode_default_is_stock_and_kernels_still_run_elsewhere(clean, emulated):
+    """Default install: the XLAYER tail graph uses the previous prologue; `_tm_prologue` / `_tm_mid` use the kernels."""
+    assert P._tail_plus_pro.__module__ == T.__name__
+    with torch.no_grad():
+        P._tail_plus_pro(*_tail_case(32))
+    assert emulated == {}
+    g, z, mask = _inputs(32, torch.bfloat16)
+    w, _ = _tm_weights(g, torch.bfloat16)
+    P._tm_prologue(z, mask, *w)
     assert emulated == {"trimul_prologue": 1}
+
+
+@pytest.mark.parametrize("env,mode", ((None, "stock"), ("stock", "stock"), ("nki", "nki"), ("NKI", "nki")))
+def test_tail_env_selects_mode(env, mode, clean, monkeypatch):
+    monkeypatch.setattr(T, "_nki_kernels", lambda lnc: emulated_kernels(dict(clean), {}))
+    monkeypatch.setenv(FLAG, "fused")
+    if env is None:
+        monkeypatch.delenv("BOLTZ_NEURON_TRIMUL_NKI_TAIL", raising=False)
+    else:
+        monkeypatch.setenv("BOLTZ_NEURON_TRIMUL_NKI_TAIL", env)
+    installed = {"patches": []}
+    assert sp_tuning.apply(installed, "sampler-inner") == [FLAG]
+    assert f"_tail_plus_pro prologue {mode};" in installed["patches"][0]
+    assert ("_tail_plus_pro" in P._sp_trimul_nki_orig) == (mode == "stock")
+
+
+def test_tail_mode_invalid(clean):
+    with pytest.raises(ValueError):
+        T.install(kernels=emulated_kernels(dict(clean), {}), tail="split")
+    assert T.KERNELS == {} and P._tail_plus_pro.__module__ == P.__name__
 
 
 def test_with_trimul_layout_wraps_its_prologue(clean, monkeypatch):
@@ -276,9 +322,10 @@ def test_install_patches_every_loaded_copy_and_drops_compiled_graphs(clean, monk
         top._XLAYER_COMPILED["stale"] = object()
         assert T.install(kernels=emulated_kernels(dict(clean), {})) == 2
         for mod in (top, P):
-            assert all(getattr(mod, s).__module__ == T.__name__ for s in T._SLOTS)
+            assert all(getattr(mod, s).__module__ == T.__name__ for s in T._SLOTS + ("_tail_plus_pro",))
         assert top._TM_COMPILED == {} and top._XLAYER_COMPILED == {}
         T.uninstall()
-        assert all(getattr(top, s).__name__ == s and getattr(top, s).__module__ == "patches" for s in T._SLOTS)
+        assert all(getattr(top, s).__name__ == s and getattr(top, s).__module__ == "patches"
+                   for s in T._SLOTS + ("_tail_plus_pro",))
     finally:
         sys.modules.pop("patches", None)
