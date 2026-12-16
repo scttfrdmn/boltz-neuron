@@ -10,6 +10,8 @@ any dtype and partition count. This module states the stricter semantics as func
     instruction's operands are resolved to (buffer, dtype, partitions, byte range), and per-element PSUM / SBUF
     state is tracked, so the rules fire with exact shapes at J = 416 / 960.
   * lint(): an AST pass over a kernel file, for what has to be checked statically.
+  * SimStrict: a context manager that wraps nki.isa for one nki.simulate run on a host with nki 0.8 (plan step 3),
+    so the rules (plus R6, PSUM aliasing between tiles at one address) hold on the simulator's real numerics.
 
 Rules. "doc" means the rule comes from the nki 0.8 docs as quoted in this repo's kernels. "evidence" means it rests on
 device results. "hypothesis" means it is unconfirmed and may be relaxed when a device micro-test says so (device
@@ -424,6 +426,7 @@ def _make_fake():
         "reciprocal": (("dst",), ("data",), ("dst", "data")),
         "nc_stream_shuffle": (("dst",), ("src",), ("src", "dst")),
         "iota": (("dst",), (), ("dst",)),
+        "tensor_partition_reduce": (("dst",), ("data",), ("dst", "op", "data")),
     }
     for op, (dsts, srcs, params) in specs.items():
         fn = simple(op, dsts, srcs)
@@ -741,6 +744,175 @@ def lint(path, bindings=None):
 
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+# ---------------------------------------------------------------- the rules inside nki.simulate (host with nki 0.8)
+
+_SIM_SKIP = ("get_nc_version", "nc_version", "dge_mode", "engine", "oob_mode", "reduce_cmd")
+_SIM_READS = ("data", "data1", "data2", "src", "stationary", "moving", "operand0", "operand1", "scale", "bias",
+              "in_", "x", "y")
+
+
+class SimStrict:
+    """Context manager: wraps every nki.isa instruction for one nki.simulate run (plan step 3), so the rules hold on the
+    real simulator's numerics, not only on trace()'s stand-in. Per instruction (operands by keyword; LNC cores are
+    the simulator's threads, each with its own PSUM state):
+      R1   an operand read from PSUM holds NaN (the simulator NaN-fills each allocation: a read of unwritten PSUM)
+      R2   nc_matmul without an explicit accumulate=
+      R3   nc_transpose / is_transpose input not bf16 / fp16 / fp8, or not 32 / 64 / 128 partitions
+      R4   a PE destination not at a 2 KiB bank start, or crossing a bank (absolute bytes: explicit PSUM addresses)
+      R5   tile_size not in {32, 64, 128}, tile_position not on its grid, operands outside the tile's PE rows
+      R6   PSUM aliasing: a read, or accumulate=True, of a tile after another allocation wrote the same bank. The
+           simulator gives each allocation its own storage; on the device tiles at one address share it.
+      G1   a GpSimd instruction with a PSUM operand (GpSimd has no PSUM port)
+      W1   an operand read from SBUF holds NaN (unwritten SBUF; a warning, as trace()'s W1)
+    and the simulator's own UserWarnings (accumulate UB and the like) are raised as errors.
+    findings: Counter of (rule, op, kernel line, message); errors() lists the non-W ones; ops counts instructions."""
+
+    def __init__(self, kernel_file=None, nan_sbuf=True):
+        import collections
+        import threading
+        self.kernel_file = os.path.abspath(kernel_file) if kernel_file else None
+        self.nan_sbuf = nan_sbuf
+        self.findings = collections.Counter()
+        self.ops = collections.Counter()
+        self._lock = threading.Lock()
+        self._writer = {}
+        self._saved = {}
+
+    def errors(self):
+        return {k: v for k, v in self.findings.items() if not k[0].startswith("W")}
+
+    def _line(self):
+        f = sys._getframe(2)
+        while f is not None:
+            fn = os.path.abspath(f.f_code.co_filename)
+            if (self.kernel_file and fn == self.kernel_file) or (
+                    not self.kernel_file and "/nki/" not in fn and fn != os.path.abspath(__file__)):
+                return f.f_lineno
+            f = f.f_back
+        return 0
+
+    def _add(self, rule, op, msg, line):
+        with self._lock:
+            self.findings[(rule, op, line, msg)] += 1
+
+    @staticmethod
+    def _bytes(t):
+        """(partition start, partitions, byte lo, byte hi) of a view within its storage row (absolute when the tile
+        has an explicit address)."""
+        st = t._storage
+        data = st.data
+        es = data.dtype.itemsize
+        pstride = int(np.prod(data.shape[1:])) if data.ndim > 1 else 1
+        off = int(t.offset)
+        p0, f0 = divmod(off, pstride)
+        shape, strides = tuple(t.shape), tuple(t.strides)
+        ext = sum((int(n) - 1) * abs(int(s_)) for n, s_ in zip(shape[1:], strides[1:]) if int(n) > 0)
+        base = int(st.address[1]) if st.address is not None else 0
+        return p0, int(shape[0]), base + f0 * es, base + (f0 + ext + 1) * es
+
+    def _wrap(self, name, fn):
+        import threading
+
+        import nki.language as nl
+        from nki._simulator import _tensor_to_numpy
+        from nki.language.tensor import NkiTensor
+        me = self
+
+        def is_psum(t):
+            return t.buffer == nl.psum or str(t.buffer) == "psum"
+
+        def is_sbuf(t):
+            return t.buffer == nl.sbuf or str(t.buffer) == "sbuf"
+
+        def wrapped(*args, **kw):
+            line = me._line()
+            with me._lock:
+                me.ops[name] += 1
+            tid = threading.get_ident()
+            writer = me._writer.setdefault(tid, {})
+            dst = kw.get("dst", args[0] if args and isinstance(args[0], NkiTensor) else None)
+            reads = [(k, v) for k, v in kw.items() if k in _SIM_READS and isinstance(v, NkiTensor)]
+            reads += [(f"arg{i}", v) for i, v in enumerate(args[1:]) if isinstance(v, NkiTensor)]
+            eng = str(kw.get("engine", ""))
+            if "gpsimd" in eng or name == "tensor_partition_reduce":
+                for k, v in reads + ([("dst", dst)] if dst is not None else []):
+                    if is_psum(v):
+                        me._add("G1", name, f"GpSimd {k} in PSUM", line)
+            for k, v in reads:
+                if not (is_psum(v) or is_sbuf(v)):
+                    continue
+                if is_psum(v):
+                    _, _, lo, hi = me._bytes(v)
+                    for b in range(lo // BANK, (hi - 1) // BANK + 1):
+                        if writer.get(b) != v._storage.tensor_id:
+                            me._add("R6", name, f"{k} reads PSUM bank {b} last written by another tile", line)
+                a = _tensor_to_numpy(v)
+                if a.dtype.kind == "f" or "float" in str(a.dtype):
+                    bad = not np.isfinite(np.asarray(a, dtype=np.float32)).all() if a.size else False
+                    if bad and np.isnan(np.asarray(a, dtype=np.float32)).any():
+                        if is_psum(v):
+                            me._add("R1", name, f"{k} reads NaN (unwritten) PSUM", line)
+                        elif me.nan_sbuf:
+                            me._add("W1", name, f"{k} reads NaN (unwritten) SBUF", line)
+            pe = name in ("nc_matmul", "nc_transpose")
+            if name == "nc_matmul" and kw.get("accumulate", None) is None:
+                me._add("R2", name, "accumulate not explicit", line)
+            if name == "nc_transpose" or (name == "nc_matmul" and kw.get("is_transpose")):
+                x = kw.get("data", kw.get("stationary"))
+                for rule, msg in check_transpose(str(x.dtype).split(".")[-1], int(x.shape[0])):
+                    me._add(rule, name, msg, line)
+            if pe and dst is not None and is_psum(dst):
+                _, _, lo, hi = me._bytes(dst)
+                for rule, msg in check_psum_dst(lo, hi):
+                    me._add(rule, name, msg, line)
+                if name == "nc_matmul" and kw.get("accumulate") is True:
+                    for b in range(lo // BANK, (hi - 1) // BANK + 1):
+                        if writer.get(b) != dst._storage.tensor_id:
+                            me._add("R6", name, f"accumulate=True onto bank {b} last written by another tile", line)
+            if name == "nc_matmul" and kw.get("tile_size") is not None:
+                ts, tp = tuple(kw["tile_size"]), tuple(kw.get("tile_position") or (0, 0))
+                if any(x not in TRANSPOSE_P for x in ts) or any(p_ % s_ for p_, s_ in zip(tp, ts)):
+                    me._add("R5", name, f"tile_size {ts} / tile_position {tp} off the 32 / 64 / 128 grid", line)
+                for k in ("stationary", "moving"):
+                    p0, pn, _, _ = me._bytes(kw[k])
+                    if p0 < tp[0] or p0 + pn > tp[0] + ts[0]:
+                        me._add("R5", name, f"{k} partitions [{p0}, {p0 + pn}) outside PE rows {tp[0]} + {ts[0]}",
+                                line)
+                if int(kw["stationary"].shape[-1]) > ts[1]:
+                    me._add("R5", name, f"stationary columns {kw['stationary'].shape[-1]} > tile_size {ts[1]}", line)
+            res = fn(*args, **kw)
+            if dst is not None and isinstance(dst, NkiTensor) and is_psum(dst):
+                _, _, lo, hi = me._bytes(dst)
+                for b in range(lo // BANK, (hi - 1) // BANK + 1):
+                    writer[b] = dst._storage.tensor_id
+            return res
+
+        return wrapped
+
+    def __enter__(self):
+        import warnings
+
+        import nki.isa as nisa
+        self._cw = warnings.catch_warnings()
+        self._cw.__enter__()
+        warnings.simplefilter("error", UserWarning)        # process-wide: the LNC cores are threads
+        for name in dir(nisa):
+            f = getattr(nisa, name)
+            if name.startswith("_") or name in _SIM_SKIP or not callable(f) or isinstance(f, type):
+                continue
+            self._saved[name] = f
+            setattr(nisa, name, self._wrap(name, f))
+        return self
+
+    def __exit__(self, *exc):
+        import nki.isa as nisa
+        for name, f in self._saved.items():
+            setattr(nisa, name, f)
+        self._saved.clear()
+        self._cw.__exit__(None, None, None)
+        return False
 
 
 def trace_k24v2(J, rows=2, H=4, D=32, grid=2, strict=False, **kw):

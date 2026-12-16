@@ -89,8 +89,10 @@ def _vmean(vh):
 # ---------------------------------------------------------------- fp64 reference
 
 
-def exact(q, k, v, g, tri, tok, rows, H, inf=1e9):
-    """fp64 stock semantics -> out [I, J, H*D] (fp64)."""
+def exact(q, k, v, g, tri, tok, rows, H, inf=1e9, g_pre=False):
+    """fp64 stock semantics -> out [I, J, H*D] (fp64). g_pre: g is linear_g's output, the gate is sigmoid(g)."""
+    if g_pre:
+        g = torch.sigmoid(g.to(F64))
     qh, kh, vh = (split_heads(t.to(F64), H) for t in (q, k, v))
     D = qh.shape[-1]
     scale = 1.0 / math.sqrt(D)
@@ -118,18 +120,33 @@ def v3_shift(q, k, tri, tok, H, bound_on=True, offset=0.0):
 
 
 def v3(q, k, v, g, tri, tok, rows, H, bound_on=True, bound_via="pe", denom="ones", offset=0.0, l_floor=L_FLOOR,
-       gate="fused", detail=False):
+       gate="fused", detail=False, shift="bias", g_pre=False):
     """v3 numerics -> out [I, J, H*D] bf16 (see the module docstring). detail=True also returns a dict with l,
-    the per-row largest exp argument and the raw (pre-padded-row) core output."""
+    the per-row largest exp argument and the raw (pre-padded-row) core output.
+    shift="row" (the k24v3_kernel form): the resident bias is not shifted (biasT = bias / scale) and the whole shift,
+    (max_{real k} bias + offset) / scale + b / scale, enters PSUM as one bf16 value per (i, h, q) through the 33rd
+    contraction row ([K | 1] . [Q | bf16(-shift)]); needs bound_on and bound_via="pe".
+    g_pre=True: g is linear_g's output (pre-sigmoid) and the gate is bf16(sigmoid(fp32(g))), as the kernel computes it."""
     assert bound_via in ("pe", "dve") and denom in ("ones", "matmul") and gate in ("fused", "torch")
+    assert shift in ("bias", "row") and (shift == "bias" or (bound_on and bound_via == "pe")), (shift, bound_via)
+    if g_pre:
+        g = torch.sigmoid(g.to(BF16).float()).to(BF16)
     qh, kh, vh = (split_heads(t.to(BF16), H) for t in (q, k, v))
     I, _, J, D = qh.shape
     scale = 1.0 / math.sqrt(D)
     biasT, b = v3_shift(q.to(BF16), k.to(BF16), tri, tok, H, bound_on, offset)
+    if shift == "row":
+        bias = full_bias(tri, tok)
+        mb = (bias.masked_fill(~tok.view(1, 1, -1), -math.inf).amax(-1) if bool(tok.any())
+              else torch.zeros(bias.shape[:2]))                                # [H, q]
+        biasT = (bias / scale).transpose(1, 2).contiguous()                     # [H, k, q] fp32, unshifted
+        row = (-((mb[None] + offset) / scale + b / scale)).to(BF16).float()     # [I, H, q]
     qf, kf, vf = qh.float(), kh.float(), vh.float()
     # 2. S^T [I, H, k, q] in fp32 PSUM (one PE pass: contraction D or D + 1 <= 128)
     sT = torch.einsum("ihkd,ihqd->ihkq", kf, qf)
-    if b is not None and bound_via == "pe":
+    if shift == "row":
+        sT = sT + row[:, :, None, :]
+    elif b is not None and bound_via == "pe":
         sT = sT + (-b / scale).to(BF16).float()[:, :, None, :]           # 1 * bf16(-b / scale), fp32 accumulate
     # 3. fp32 bias add (DVE)
     t = sT + biasT[None]
@@ -192,10 +209,11 @@ def cte_like(q, k, v, g, tri, tok, rows, H):
 # ---------------------------------------------------------------- module wrappers
 
 
-def module_inputs(x, mask, W, starting, dtype=BF16, rows=None):
+def module_inputs(x, mask, W, starting, dtype=BF16, rows=None, g_pre=False):
     """_forward_fn's front end: (q, k, v, g, tri, tok, real_rows) in natural layout, in `dtype` (bf16: the device's
     torch ops). x [1, N, N, C], mask [1, N, N]; W: dict ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g (, w_o). rows: optional
-    row indices i (in the node's frame) for q / k / v / g (tri always covers all J)."""
+    row indices i (in the node's frame) for q / k / v / g (tri always covers all J). g_pre=True returns linear_g's
+    output (the kernel applies the sigmoid; pair with exact / v3(g_pre=True))."""
     if not starting:
         x = x.transpose(-2, -3)
         mask = mask.transpose(-1, -2)
@@ -208,7 +226,7 @@ def module_inputs(x, mask, W, starting, dtype=BF16, rows=None):
     tri = torch.nn.functional.linear(x0, W["w_tri"].to(dtype))               # [q, k, H]
     xr = x0 if rows is None else x0[rows]
     proj = [torch.nn.functional.linear(xr, W[n].to(dtype)) for n in ("w_q", "w_k", "w_v", "w_g")]
-    g = torch.sigmoid(proj[3])
+    g = proj[3] if g_pre else torch.sigmoid(proj[3])
     rr = real_rows if rows is None else real_rows[rows]
     return proj[0], proj[1], proj[2], g, tri, tok, rr
 
