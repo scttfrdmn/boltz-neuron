@@ -144,19 +144,24 @@ def aligned(J, n_real, rows, qk_target, b_extra, bias_range, seed=0):
 
 
 def test_stress_step1_maxima():
-    """At and a little beyond the step-1 maxima (T1037/T1061: B <= ~80, exc <= ~70, bias range <= ~22): both stabilisers
-    are exact to bf16 level."""
-    q, k, v, g, tri, tok, rr = aligned(960, 949, [0, 300, 948, 950], qk_target=63.0, b_extra=45.0, bias_range=24.0)
+    """At the step-1 maxima on real trunk activations: B up to 93, exc (row max - max bias) up to 87.5 and bias range
+    up to 22.5, all at T1061's MSA-module layer 3, start node, pass 0. The bound keeps every exp argument in
+    [-gap, 0], and with it v3 is exact to bf16 level. Without the bound the largest argument reaches ~87, which
+    leaves no headroom below fp32 / bf16 overflow (88.7). A constant offset of 40 folded into the resident bias
+    (bound off) restores the headroom on both sides."""
+    q, k, v, g, tri, tok, rr = aligned(960, 949, [0, 300, 948, 950], qk_target=79.0, b_extra=30.0, bias_range=24.0)
     b = R.bound(q.float(), k.float(), tok, H)
-    assert float(b.max()) > 80.0
+    assert float(b.max()) > 92.0
     ref = R.exact(q, k, v, g, tri, tok, rr, H)
     cte = R.rel_l2(R.cte_like(q, k, v, g, tri, tok, rr, H), ref)
-    for var in VARIANTS:
+    for var in VARIANTS[:3] + [dict(bound_on=False, offset=40.0)]:
         o, d = R.v3(q, k, v, g, tri, tok, rr, H, detail=True, **var)
         assert bool(torch.isfinite(o).all())
         assert R.rel_l2(o, ref) < max(V3_MAX, cte), (var, R.rel_l2(o, ref), cte)
         am = d["arg_max"][rr]
-        assert float(am.max()) < 88.0 and float(am.min()) > -87.0
+        assert float(am.max()) < 50.0 and float(am.min()) > -87.0
+    _, d = R.v3(q, k, v, g, tri, tok, rr, H, bound_on=False, detail=True)
+    assert float(d["arg_max"][rr].max()) > 84.0                                # offset 0: within ~4 of overflow
 
 
 def test_stress_bound_underflow_and_k62_margin():

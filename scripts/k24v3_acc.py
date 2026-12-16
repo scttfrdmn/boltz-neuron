@@ -11,7 +11,8 @@ nodes:
   boltz-L<n>  Boltz-2 pairformer layer n weights on a N(0, 1) pair input, k24_bench.py's setup. The device measured
               the current kernel at 0.0132 / 0.0127 (416) and 0.0136 / 0.0131 (960) module-level rel L2 against fp32
   acts        real trunk inputs of single calls dumped by scripts/k24v3_stats.py --dump (the call's own weights),
-              zero-padded to the K-24 shape with the padded tokens masked
+              zero-padded to the K-24 shape with the padded tokens masked; the rows evaluated include the call's
+              3 rows of largest B and of largest exc
 Errors per case, over a subset of rows i (incl. the last real row and a padded row):
   core       the gated output [I, J, H*D] from the same bf16 q / k / v / g / tri against exact() on those values
   module     linear_o of it, with the bf16 LayerNorm / projections, against the whole module in fp64 from fp32 inputs
@@ -46,6 +47,23 @@ def rows_for(J, n_real, nrows):
     r = sorted(set([int(x) for x in torch.linspace(0, n_real - 1, nrows - 2)] + [n_real - 1] +
                    ([n_real, J - 1] if n_real < J else [])))
     return torch.tensor(r)
+
+
+def extreme_rows(x, mask, W, starting, n=3, chunk=32):
+    """Rows i with the largest B and the largest exc (row max - max bias) over heads and queries (fp32, all rows), so
+    the evaluated subset includes the call's worst rows."""
+    q, k, v, g, tri, tok, rr = R.module_inputs(x, mask, W, starting, dtype=torch.float32)
+    bmax = R.bound(q, k, tok, H).masked_fill(~tok.view(1, 1, -1), 0).amax((1, 2))
+    bias = R.full_bias(tri, tok)
+    mb = bias.masked_fill(~tok.view(1, 1, -1), -math.inf).amax(-1)                    # [H, q]
+    emax = torch.full((q.shape[0],), -math.inf)
+    for i0 in range(0, q.shape[0], chunk):
+        qh, kh = R.split_heads(q[i0:i0 + chunk], H), R.split_heads(k[i0:i0 + chunk], H)
+        s = torch.einsum("ihqd,ihkd->ihqk", qh, kh) / math.sqrt(D) + bias[None]
+        e = (s.amax(-1) - mb[None]).masked_fill(~tok.view(1, 1, -1), -math.inf)
+        emax[i0:i0 + chunk] = e.amax((1, 2))
+    bmax, emax = bmax.masked_fill(~rr, 0), emax.masked_fill(~rr, -math.inf)
+    return sorted(set(bmax.topk(n).indices.tolist()) | set(emax.topk(n).indices.tolist())), float(emax.max())
 
 
 def evaluate(x, mask, W, starting, rows):
@@ -127,13 +145,16 @@ def main():
         J = 32 * math.ceil(n / 32)
         x, mask = pad_to(d["x"], d["mask"], J)
         node = "start" if d["starting"] else "end"
-        r = evaluate(x, mask, d["W"], d["starting"], rows_for(J, n, ns.rows))
+        top, emax = extreme_rows(x, mask, d["W"], d["starting"])
+        rows = torch.tensor(sorted(set(rows_for(J, n, ns.rows).tolist()) | set(top)))
+        r = evaluate(x, mask, d["W"], d["starting"], rows)
+        r["exc_max_fp32"] = emax
         r.update(set=f"{d['target']} {d['name'].replace('_module', '').replace('.pairformer_layer', '')}@{d['pass']}",
                  J=J, node=node)
         out.append(r)
         print(json.dumps(r), flush=True)
     names = [n for n, _ in VARIANTS]
-    print("\n| set | J | node | B max | " + " | ".join(f"{n} core / module" for n in names)
+    print("\n| set | J | node | B max (rows evaluated) | " + " | ".join(f"{n} core / module" for n in names)
           + " | v3 pre-round core |")
     print("|---|---:|---|---:|" + "---|" * len(names) + "---:|")
     for r in out:
