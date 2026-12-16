@@ -106,5 +106,6 @@ def _load() -> None:
     register_info(
         "BOLTZ_NEURON_K24_IMPL",
         "K-24 tri-attn softmax core: v2 = keys-on-partitions NKI kernel (no P^T transpose) where supported, "
+        "v3 = shifted-softmax kernel with the gate fused (N > K62_MAX_N, N <= 1,024), "
         "current kernel otherwise (k24_tri_attn.py, with BOLTZ_NEURON_TRI_ATTN=k24; tutorial #79)",
     )

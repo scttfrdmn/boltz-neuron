@@ -15,7 +15,7 @@ from boltz_neuron import k24v2 as V  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 H, D = 4, 32
 V2_ENV = ("BOLTZ_NEURON_K24_IMPL", "BOLTZ_NEURON_K24_V2_BIAS_DVE", "BOLTZ_NEURON_K24_V2_NORM",
-          "BOLTZ_NEURON_K24_V2_ROWTILE", "BOLTZ_NEURON_K24_V2_BIAS")
+          "BOLTZ_NEURON_K24_V2_ROWTILE", "BOLTZ_NEURON_K24_V2_BIAS", "BOLTZ_NEURON_K24_V3_BIAS_ADD")
 
 
 @pytest.fixture
@@ -81,7 +81,7 @@ def test_impl_flag_default_v2_and_invalid(tri):
     with pytest.raises(ValueError, match="BOLTZ_NEURON_K24_V2_BIAS"):
         tri(BOLTZ_NEURON_K24_IMPL="v2", BOLTZ_NEURON_K24_V2_BIAS="hilo")
     with pytest.raises(ValueError, match="BOLTZ_NEURON_K24_IMPL"):
-        tri(BOLTZ_NEURON_K24_IMPL="v3")
+        tri(BOLTZ_NEURON_K24_IMPL="v4")
 
 
 @pytest.mark.parametrize("J, d, h, rows, ok", [
@@ -128,7 +128,7 @@ def test_bench_knobs_accept_v2():
     assert B.parse_config("v2:K24_IMPL=v2,K24_V2_BIAS_DVE=0.25")["env"] == {P + "IMPL": "v2",
                                                                             P + "V2_BIAS_DVE": "0.25"}
     assert B.validate({P + "IMPL": "v2", P + "V2_NORM": "dve", P + "V2_BIAS_DVE": "0"})[0] == []
-    assert any("valid" in e for e in B.validate({P + "IMPL": "v3"})[0])
+    assert any("valid" in e for e in B.validate({P + "IMPL": "v4"})[0])
     assert any("no effect without K24_IMPL=v2" in w for w in B.validate({P + "V2_BIAS_DVE": "0.25"})[1])
     assert any("no effect without K24_IMPL=v2" in w for w in B.validate({P + "V2_ROWTILE": "1"})[1])
     assert B.validate({P + "IMPL": "v2", P + "V2_ROWTILE": "1"}) == ([], [])

@@ -45,9 +45,10 @@ def test_no_flag_no_change(all_off):
     import boltz_neuron.k24_tri_attn as K
 
     K = importlib.reload(K)                            # K-24 v2 off: the current kernel's graphs, as before
-    assert K.IMPL == "cte" and K._use_v2(416, 4, 32)[0] is False
+    assert K.IMPL == "cte" and K._use_v2(416, 4, 32)[0] is False and K._use_v3(960, 4, 32)[0] is False
     assert K._graph_fn(True, 416, 4, 32) is K._forward_fn and K._graph_fn(False, 416, 4, 32) is K._forward_fn_v2
     assert K._graph_fn(True, 1024, 4, 32) is K._forward_fn_v2 and K.CALLS["v2_unsupported"] == 0
+    assert K._graph_fn(False, 960, 4, 32) is K._forward_fn_v2 and K.CALLS["v3_unsupported"] == 0
 
 
 @pytest.mark.parametrize("off", ["0", "", "false", "no", "off"])

@@ -30,6 +30,7 @@ import sys
 import torch
 
 from boltz_neuron import k24v2
+from boltz_neuron import k24v3_ref
 
 LNC = int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2"))
 I_CHUNK = int(os.environ.get("BOLTZ_NEURON_K24_I_CHUNK", "64"))  # rows i per kernel call
@@ -53,8 +54,8 @@ _PT_PE_MAX_N = int(os.environ.get("BOLTZ_NEURON_K24_PT_PE_MAX_N", "0"))
 # H = 4, N % 32 == 0, N <= 2,048), and the current kernel (LAYOUT / TPOUT / BIAS / PT / ... as below) otherwise.
 # Read here, at import; the choice is made per (node, shape) before torch.compile traces the graph.
 IMPL = os.environ.get("BOLTZ_NEURON_K24_IMPL", "cte").strip().lower() or "cte"
-if IMPL not in ("cte", "v2"):
-    raise ValueError(f"BOLTZ_NEURON_K24_IMPL={IMPL!r}: valid 'cte' (default) or 'v2'")
+if IMPL not in ("cte", "v2", "v3"):
+    raise ValueError(f"BOLTZ_NEURON_K24_IMPL={IMPL!r}: valid 'cte' (default), 'v2' or 'v3'")
 # v2 kernel options (kernel kwargs, so in the compile cache key): BIAS_DVE = fraction of the score tiles whose bias
 # the Vector Engine adds (the rest: identity matmul on the PE; 0.75 = fastest in the compiler perf model at 416 and
 # within 1.3% of it at 960 tokens); NORM = how O is normalised: "pe" = fp32 PE transposes
@@ -68,8 +69,25 @@ V2_BIAS = os.environ.get("BOLTZ_NEURON_K24_V2_BIAS", "scaled").strip().lower() o
 if V2_BIAS not in ("scaled", "exact"):
     raise ValueError(f"BOLTZ_NEURON_K24_V2_BIAS={V2_BIAS!r}: valid 'scaled' (default) or 'exact'")
 
+# K-24 v3 (tutorial #79): BOLTZ_NEURON_K24_IMPL=v3 runs the softmax core and the sigmoid gate in
+# boltz_neuron/k24v3_kernel.py (keys on partitions, the softmax shifted by a per-query upper bound of the scores that
+# enters the PE as a 33rd contraction row, fp32 bias, no row max, no DMA transposes), fed by one fused q / k / v / g
+# projection; the ending node is read and written in place (no transposes of x or the output in torch). It serves
+# N > K62_MAX_N where v3_supported() holds (D = 32, H = 4, LNC = 2, N % 32 == 0, N <= 1,024); N <= K62_MAX_N keeps
+# K-62 (BOLTZ_NEURON_K62=1) or the current kernel, as do unsupported shapes. Validated in the NKI simulator and
+# compiled off-device (2026-12-16); not yet run on a device. V3_BIAS_ADD: head = one score tile and DVE bias add per
+# head (default; compiler perf model 1.74 vs 2.19 ms per 64-row call at 960), pair = both heads per DVE add (half the
+# DVE bias-add instructions, the PE and DVE then alternate).
+V3_BIAS_ADD = os.environ.get("BOLTZ_NEURON_K24_V3_BIAS_ADD", "head").strip().lower() or "head"
+if V3_BIAS_ADD not in ("head", "pair"):
+    raise ValueError(f"BOLTZ_NEURON_K24_V3_BIAS_ADD={V3_BIAS_ADD!r}: valid 'head' (default) or 'pair'")
+V3_MAX_N = 1024           # k24v3_kernel.plan's limit
+V3_ROW_MAX_N = 960        # SBUF: the one-row score unit fits up to 960 tokens (183 KiB / partition); 512-query chunks
+                          # above
+
 _cte = None
 _v2 = None
+_v3 = None
 
 # K-62 (opt-in, default off): BOLTZ_NEURON_K62=1 replaces the attention_cte fork with the purpose-built packed
 # triangle-attention core (boltz_neuron/k62_tri_attn_kernel.py: 4 rows of one head row-tiled on the PE at partitions
@@ -91,7 +109,8 @@ K62_V3_MIN_N = int(os.environ.get("BOLTZ_NEURON_K62_V3_MIN_N", "0"))
 _k62 = None
 _compiled = {}
 _compiled_v2 = {}
-CALLS = {"k24": 0, "fallback": 0, "v2": 0, "v2_unsupported": 0}
+_compiled_v3 = {}
+CALLS = {"k24": 0, "fallback": 0, "v2": 0, "v2_unsupported": 0, "v3": 0, "v3_unsupported": 0}
 
 
 def _kernel():
@@ -110,6 +129,15 @@ def _kernel_v2():
         from boltz_neuron.k24v2_kernel import k24v2_attention
         _v2 = wrap_nki(k24v2_attention)
     return _v2
+
+def _kernel_v3():
+    global _v3
+    if _v3 is None:
+        from torch_neuronx import wrap_nki
+        from boltz_neuron.k24v3_kernel import k24v3_attention
+        _v3 = wrap_nki(k24v3_attention)
+    return _v3
+
 
 def _k62_kernel():
     global _k62
@@ -357,8 +385,82 @@ def _forward_fn_k24v2(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
     return out
 
 
-def _graph_fn(starting, J, H, D):
-    """The graph function for one (node, N): v2 when requested and supported, else the current kernel's layout."""
+def v3_supported(J, D, H, ic, lnc=None, inf=1e9):
+    """(the v3 kernel supports this call shape, reason if not). Host-side mirror of k24v3_kernel.plan / sbuf_bytes
+    (tests/test_k24v3_wiring.py checks the two agree)."""
+    lnc = LNC if lnc is None else lnc
+    if D != 32:
+        return False, f"D={D} (v3: 32)"
+    if H != 4:
+        return False, f"H={H} (v3: 4, one head pair per core)"
+    if lnc != 2:
+        return False, f"LNC={lnc} (v3: 2)"
+    if J % 32 or not 32 <= J <= V3_MAX_N:
+        return False, f"N={J} (v3: a multiple of 32, 32..{V3_MAX_N})"
+    if ic < 1:
+        return False, f"rows per call {ic}"
+    if inf != 1e9:
+        return False, f"inf={inf} (the kernel folds the key mask with 1e9)"
+    return True, ""
+
+
+def _v3_unit(J):
+    return "row" if J <= V3_ROW_MAX_N else "chunk"
+
+
+def _use_v3(J, H, D, inf=1e9):
+    """(use the v3 kernel for this graph, reason if not). Decided before tracing, from static shapes only."""
+    if IMPL != "v3":
+        return False, "BOLTZ_NEURON_K24_IMPL != v3"
+    if J <= K62_MAX_N:
+        return False, f"N={J} <= K62_MAX_N={K62_MAX_N} (K-62 / current kernel)"
+    return v3_supported(J, D, H, _v2_chunk(J), inf=inf)
+
+
+def _forward_fn_k24v3(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, starting: bool, inf: float, H: int,
+                      D: int):
+    """K-24 v3 graph (BOLTZ_NEURON_K24_IMPL=v3): LayerNorm, tri = linear(x, w_tri), one fused projection
+    x @ k24v3_ref.fused_weight(q, k, v, g)^T straight into the per-call layout, the kernel (softmax core and sigmoid
+    gate, k24v3_kernel.k24v3_attention), linear_o. The ending node is not transposed: the kernel reads the
+    untransposed qkvg [J, rows, F] and tri [k, q, H] (transposed=True) and writes out [J, rows, H D]. Same math as
+    _forward_fn; padded rows -> uniform mean of v over all keys (the kernel's rows mask)."""
+    x = torch.nn.functional.layer_norm(x, (x.shape[-1],), ln_w.to(x.dtype), ln_b.to(x.dtype), 1e-5)
+    x0 = x[0]
+    A, Bn, C = x0.shape                                  # starting: [i, j]; ending: [j, i] (the untransposed frame)
+    m = mask[0]
+    if starting:
+        I, J = A, Bn
+        tok, rows = m.amax(0), m.amax(1)
+    else:
+        J, I = A, Bn
+        tok, rows = m.amax(1), m.amax(0)
+    ic = _v2_chunk(I)
+    nc = I // ic
+    tok = (tok > 0).float().view(1, J)
+    rows = (rows > 0).float().view(nc, 1, ic)
+    tri = torch.nn.functional.linear(x0, w_tri).to(torch.bfloat16)                       # [A, Bn, H]
+    wf = k24v3_ref.fused_weight(w_q, w_k, w_v, w_g, H)                                   # [4 H D, C]
+    if starting:
+        qkvg = torch.nn.functional.linear(x0.view(nc, ic, J, C), wf)                     # [nc, ic, J, F]
+    else:
+        qkvg = torch.nn.functional.linear(x0.view(J, nc, ic, C).transpose(0, 1), wf)     # [nc, J, ic, F]
+    qkvg = qkvg.to(torch.bfloat16)
+    kern = _kernel_v3()[LNC]
+    dge = _kernel_opts(J)["k24_dge"]
+    outs = [kern(qkvg[c], tri, tok, rows[c], scale=1.0 / math.sqrt(D), transposed=not starting, unit=_v3_unit(J),
+                 bias_add=V3_BIAS_ADD, dge=dge) for c in range(nc)]
+    o = torch.cat(outs, 0 if starting else 1) if nc > 1 else outs[0]                     # [A, Bn, H D]
+    return torch.nn.functional.linear(o.to(w_o.dtype), w_o)[None]
+
+
+def _graph_fn(starting, J, H, D, inf=1e9):
+    """The graph function for one (node, N): v3 / v2 when requested and supported, else the current kernel's layout."""
+    ok, why = _use_v3(J, H, D, inf)
+    if ok:
+        return _forward_fn_k24v3
+    if IMPL == "v3":
+        CALLS["v3_unsupported"] += 1
+        print(f"[boltz-neuron] K-24 v3: not used for N={J} ({why})", flush=True)
     ok, why = _use_v2(J, H, D)
     if ok:
         return _forward_fn_k24v2
@@ -431,13 +533,16 @@ def forward(self, x, mask=None, chunk_size=None, use_kernels=False, residual=Fal
     key = (bool(self.starting), tuple(x.shape), x.dtype, bool(residual))
     fn = _compiled.get(key)
     if fn is None:
-        base = _graph_fn(bool(self.starting), x.shape[1], int(self.mha.no_heads), int(self.mha.c_hidden))
+        base = _graph_fn(bool(self.starting), x.shape[1], int(self.mha.no_heads), int(self.mha.c_hidden),
+                         float(self.inf))
         fn = torch.compile(_res_wrap(base) if residual else base, backend="neuron", fullgraph=True, dynamic=False)
         _compiled[key] = fn
         _compiled_v2[key] = base is _forward_fn_k24v2
+        _compiled_v3[key] = base is _forward_fn_k24v3
         print(f"[boltz-neuron] K-24 tri-attn: compiling graph starting={key[0]} shape={key[1]}"
-              + (f" ({base.__name__})" if IMPL == "v2" else ""), flush=True)
+              + (f" ({base.__name__})" if IMPL in ("v2", "v3") else ""), flush=True)
     CALLS["v2"] += int(_compiled_v2.get(key, False))
+    CALLS["v3"] += int(_compiled_v3.get(key, False))
     mha = self.mha
     return fn(x, mask.to(x.dtype), self.layer_norm.weight, self.layer_norm.bias, self.linear.weight,
               mha.linear_q.weight, mha.linear_k.weight, mha.linear_v.weight, mha.linear_g.weight, mha.linear_o.weight,

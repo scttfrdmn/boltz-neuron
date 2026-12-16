@@ -72,10 +72,14 @@ class Knob:
 
 
 KNOBS = (
-    Knob(P + "IMPL", "cte", ("cte", "v2"), ("v2",),
+    Knob(P + "IMPL", "cte", ("cte", "v2", "v3"), ("v2", "v3"),
          note="softmax core: cte = vendored attention_cte; v2 = keys-on-partitions kernel "
-              "(boltz_neuron/k24v2_kernel.py, no P^T transpose) for N % 32 == 0, N <= 2,048, D = 32, H = 4, else cte "
-              "(tutorial #79)"),
+              "(boltz_neuron/k24v2_kernel.py, no P^T transpose) for N % 32 == 0, N <= 2,048, D = 32, H = 4, else cte; "
+              "v3 = boltz_neuron/k24v3_kernel.py (shifted softmax, gate in the kernel, fused projection) for "
+              "K62_MAX_N < N <= 1,024, N % 32 == 0, D = 32, H = 4, LNC = 2, else K-62 / cte (tutorial #79)"),
+    Knob(P + "V3_BIAS_ADD", "head", ("head", "pair"), ("pair",), requires=((P + "IMPL", "v3"),),
+         note="v3: head = one score tile and DVE bias add per head; pair = both heads per add (half the DVE "
+              "bias-add instructions, PE and DVE alternate; perf model +26% per call at 960); only with IMPL=v3"),
     Knob(P + "V2_BIAS_DVE", "0.75", ("0", "0.25", "0.3", "0.4", "0.5", "0.6", "0.7", "0.75", "0.8", "1"),
          ("0", "0.5", "1"), requires=((P + "IMPL", "v2"),),
          note="v2: fraction of score tiles whose bias the DVE adds (rest: identity matmul on the PE); only with "
@@ -196,15 +200,21 @@ def validate(env):
     if env.get(P + "PT") and P + "PT_PE_MAX_N" in env:
         warns.append("K24_PT is set, so K24_PT_PE_MAX_N is ignored")
     v2_only = (P + "V2_BIAS_DVE", P + "V2_NORM", P + "V2_ROWTILE", P + "V2_BIAS")
-    if e[P + "IMPL"] != "v2":
-        for knob in v2_only:
-            if knob in env:
-                warns.append(f"{short(knob)} has no effect without K24_IMPL=v2")
-    else:
-        cte_only = [short(k) for k in env if k.startswith(P) and k not in v2_only + (P + "IMPL", P + "I_CHUNK",
-                                                                                   P + "DGE")]
-        if cte_only:
-            warns.append(f"{', '.join(cte_only)}: K24_IMPL=v2 uses them only for shapes v2 does not support")
+    v3_only = (P + "V3_BIAS_ADD",)
+    for impl, only in (("v2", v2_only), ("v3", v3_only)):
+        if e[P + "IMPL"] != impl:
+            for knob in only:
+                if knob in env:
+                    warns.append(f"{short(knob)} has no effect without K24_IMPL={impl}")
+        else:
+            cte_only = [short(k) for k in env if k.startswith(P) and k not in only + (P + "IMPL", P + "I_CHUNK",
+                                                                                      P + "DGE")]
+            if cte_only:
+                warns.append(f"{', '.join(cte_only)}: K24_IMPL={impl} uses them only for shapes {impl} does not "
+                             "support" + (" and N <= K62_MAX_N" if impl == "v3" else ""))
+    if e[P + "IMPL"] == "v3" and int(e["BOLTZ_NEURON_K62_V3_MIN_N"]) > 0:
+        warns.append("K24_IMPL=v3 serves N > K62_MAX_N before K-62 v3 (K62_V3_MIN_N then applies to no shape v3 "
+                     "supports)")
     if int(e[P + "I_CHUNK"]) % 32:
         warns.append("v2 nodes use K24_I_CHUNK only when it divides N (N is a multiple of 32), else 32-row chunks")
     return errs, warns
@@ -493,7 +503,8 @@ def _effective(K, starting, J):
     """The knob values the code uses for one (node, N) graph, read back from the imported modules."""
     lay = K._layout_for(starting, J)
     v2 = K._use_v2(J, HEADS, C_HIDDEN)[0]
-    if lay == "v2" or v2:
+    v3 = K._use_v3(J, HEADS, C_HIDDEN)[0]
+    if lay == "v2" or v2 or v3:
         ic = K.I_CHUNK if J % K.I_CHUNK == 0 else (32 if J % 32 == 0 else J)
         chunks = [ic] * (J // ic)
     else:
@@ -501,8 +512,9 @@ def _effective(K, starting, J):
     eff = {"layout": lay, "i_chunk": K.I_CHUNK, "kernel_calls": len(chunks), "rows_per_call": sorted(set(chunks)),
            "tpout": bool(K.TP_OUT) and lay == "v1", "bias": K.BIAS_PREC if lay == "v1" else "bf16",
            "split": K.SPLIT, "pt_pe_max_n": K._PT_PE_MAX_N, "lnc": K.LNC, **K._kernel_opts(J),
-           "impl": "v2" if v2 else "cte", "v2_bias_dve": K.V2_BIAS_DVE, "v2_norm": K.V2_NORM,
-           "v2_rowtile": K.V2_ROWTILE, "v2_bias": K.V2_BIAS}
+           "impl": "v3" if v3 else ("v2" if v2 else "cte"), "v2_bias_dve": K.V2_BIAS_DVE, "v2_norm": K.V2_NORM,
+           "v2_rowtile": K.V2_ROWTILE, "v2_bias": K.V2_BIAS, "v3_bias_add": K.V3_BIAS_ADD,
+           "v3_unit": K._v3_unit(J) if v3 else None}
     cte = sys.modules.get("boltz_neuron.k24nkilib.core.attention.attention_cte")
     if cte is not None:
         eff.update(qk_rowtile=cte._K24_QK_ROWTILE, rowmax=cte._K24_ROWMAX, bias_mode=cte._K24_BIAS_MODE)
@@ -520,7 +532,12 @@ def _expected(env, J, starting):
         ic = int(e[P + "I_CHUNK"])
         impl = "v2" if k24v2.supported(J, C_HIDDEN, HEADS, ic if J % ic == 0 else (32 if J % 32 == 0 else J))[0] \
             else "cte"
-    return {"impl": impl, "v2_bias_dve": float(e[P + "V2_BIAS_DVE"]), "v2_norm": e[P + "V2_NORM"],
+    elif impl == "v3":       # the rule of k24_tri_attn._use_v3, restated from the env
+        impl = "v3" if (int(e["BOLTZ_NEURON_K62_MAX_N"]) < J <= 1024 and J % 32 == 0 and C_HIDDEN == 32
+                        and HEADS == 4 and e["NEURON_LOGICAL_NC_CONFIG"] == "2") else "cte"
+    return {"impl": impl, "v3_bias_add": e[P + "V3_BIAS_ADD"],
+            "v3_unit": ("row" if J <= 960 else "chunk") if impl == "v3" else None,
+            "v2_bias_dve": float(e[P + "V2_BIAS_DVE"]), "v2_norm": e[P + "V2_NORM"],
             "v2_rowtile": e[P + "V2_ROWTILE"] == "1", "v2_bias": e[P + "V2_BIAS"], "layout": lay,
             "i_chunk": int(e[P + "I_CHUNK"]),
             "tpout": e[P + "TPOUT"] == "1" and lay == "v1",
@@ -895,8 +912,9 @@ def k24_call(fn, mod, x, mask):
 def cpu_reference_check(quick=False, log=print):
     """Validate (1) the fp32 reference (stock Boltz, chunked as the bench computes it) against an fp64 rewrite,
     (2) the K-24 graph functions for every LAYOUT x I_CHUNK x TPOUT x BIAS/SPLIT combination with the kernel
-    emulated on CPU, and the K-24 v2 graph (IMPL=v2) x V2_NORM x I_CHUNK with the v2 kernel emulated
-    (k24v2.Emulated), (3) the error metrics. Returns the failed checks."""
+    emulated on CPU, the K-24 v2 graph (IMPL=v2) x V2_NORM x I_CHUNK with the v2 kernel emulated
+    (k24v2.Emulated) and the K-24 v3 graph (IMPL=v3) x V3_BIAS_ADD x I_CHUNK with the v3 kernel emulated
+    (k24v3_ref.Emulated), (3) the error metrics. Returns the failed checks."""
     import torch
     torch.set_grad_enabled(False)
     from boltz_neuron import k24_tri_attn as K
@@ -912,15 +930,18 @@ def cpu_reference_check(quick=False, log=print):
     check(e0["max_abs_err"] == 0 and e0["rel_l2"] == 0, "errors(x, x) == 0")
     e1 = errors(torch.full((1, 2, 2, 1), 1.5), torch.ones(1, 2, 2, 1))
     check(abs(e1["max_abs_err"] - 0.5) < 1e-12 and abs(e1["rel_l2"] - 0.5) < 1e-12, "errors: known perturbation")
-    saved = {k: getattr(K, k) for k in ("_kernel", "_kernel_v2", "I_CHUNK", "TP_OUT", "BIAS_PREC", "SPLIT",
-                                        "V2_NORM")}
+    saved = {k: getattr(K, k) for k in ("_kernel", "_kernel_v2", "_kernel_v3", "I_CHUNK", "TP_OUT", "BIAS_PREC",
+                                        "SPLIT", "V2_NORM", "V3_BIAS_ADD")}
     emu = EmulatedCTE()
     from boltz_neuron import k24v2
     emu2 = k24v2.Emulated()
+    from boltz_neuron import k24v3_ref
+    emu3 = k24v3_ref.Emulated()
     ns, chunks = ((24, 40), (16, 64)) if quick else ((24, 40, 64), (16, 32, 64))
     try:
         K._kernel = lambda: emu
         K._kernel_v2 = lambda: emu2
+        K._kernel_v3 = lambda: emu3
         for i, node in enumerate(NODES):
             mod = randomize(node_class(node)(C_Z, C_HIDDEN, HEADS, inf=INF).eval(), 11 + i)
             for n in ns:
@@ -969,6 +990,22 @@ def cpu_reference_check(quick=False, log=print):
                             check(rows == n and all(c["norm"] == norm and c["J"] == n for c in emu2.calls),
                                   f"{what}: kernel calls {emu2.calls}"[:300])
                     K.V2_NORM = saved["V2_NORM"]
+                    # K-24 v3 graph (BOLTZ_NEURON_K24_IMPL=v3) with the v3 kernel emulated (k24v3_ref.v3)
+                    for ba in ("head", "pair"):
+                        for ic in chunks:
+                            K.I_CHUNK, K.V3_BIAS_ADD = ic, ba
+                            emu3.calls.clear()
+                            o = k24_call(K._forward_fn_k24v3, mod, z, mask)
+                            e = errors(o, r64, n - pad)
+                            worst["v3"] = max(worst.get("v3", 0.0), e["rel_l2"])
+                            what = f"{tag} IMPL=v3 V3_BIAS_ADD={ba} I_CHUNK={ic}"
+                            check(e["rel_l2"] < 2e-2 and bool(torch.isfinite(o).all()),
+                                  f"{what}: rel_l2 {e['rel_l2']:.1e}")
+                            rows = sum(c["rows"] for c in emu3.calls)
+                            check(rows == n and all(c["bias_add"] == ba and c["J"] == n and c["transposed"] is
+                                                    (node == "end") for c in emu3.calls),
+                                  f"{what}: kernel calls {emu3.calls}"[:300])
+                    K.V3_BIAS_ADD = saved["V3_BIAS_ADD"]
                     K.I_CHUNK, K.TP_OUT, K.BIAS_PREC = 64, False, "bf16"
                     dres = (k24_call(K._res_wrap(K._forward_fn), mod, z, mask) - z - k24_call(K._forward_fn, mod, z,
                                                                                             mask)).abs().max().item()

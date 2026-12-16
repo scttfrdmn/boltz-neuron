@@ -85,7 +85,7 @@ def test_simstrict_flags(mode, rule, monkeypatch):
         assert not st.findings and st.ops["nc_matmul"] == 1
 
 
-@pytest.mark.parametrize("J,n_real", [(32, 28), (64, 60), (128, 120)])
+@pytest.mark.parametrize("J,n_real", [(32, 28), (64, 60), (128, 120), (256, 250)])
 @pytest.mark.parametrize("node", ["start", "end"])
 def test_kernel_matches_emulator(J, n_real, node):
     import k24v3_sim as KS
@@ -99,9 +99,11 @@ def test_kernel_matches_emulator(J, n_real, node):
     assert r["strict_errors"] == [] and r["strict_warn"] == [], r
 
 
-@pytest.mark.parametrize("kw", [{"unit": "chunk"}, {"pv_bufs": 1, "tp_bufs": 2, "tp_evict": "alt"},
-                                {"unit": "chunk", "s_bufs": 2, "pv_bufs": 1, "t_bufs": 1, "tp_evict": "act"}, {"offset": 3.0}],
-                         ids=str)
+@pytest.mark.parametrize("kw", [{"unit": "chunk"}, {"pv_bufs": 1, "tp_evict": "alt"},
+                                {"unit": "chunk", "s_bufs": 2, "pv_bufs": 1, "t_bufs": 1, "tp_evict": "act"},
+                                {"unit": "chunk", "pv_bufs": 3}, {"offset": 3.0}, {"bias_add": "pair"},
+                                {"bias_add": "pair", "unit": "chunk", "s_bufs": 2}, {"sq_engine": "dve"},
+                                {"sq_engine": "gps"}], ids=str)
 def test_kernel_knobs(kw):
     """Performance knobs do not change the numerics (J = 672: two score banks and a 32-row tail tile)."""
     import k24v3_sim as KS
@@ -110,3 +112,47 @@ def test_kernel_knobs(kw):
     W = weights(x.shape[-1], 0)
     r = KS.run(x, mask, W, True, torch.tensor([3, 639, 640]), **kw)
     assert r["ok"] and r["strict_warn"] == [], r
+
+
+class _SimKernel:
+    """k24_tri_attn._kernel_v3() stand-in: the kernel in nki.simulate under SimStrict, per call."""
+
+    def __init__(self):
+        self.calls, self.findings = [], []
+
+    def __getitem__(self, grid):
+        return self
+
+    def __call__(self, *args, **kw):
+        from boltz_neuron import k24v3_kernel as KK
+        st = SimStrict(KK.__file__)
+        with st:
+            o = nki.simulate(KK.k24v3_attention)(*args, **kw)
+        self.calls.append(kw)
+        self.findings.append(dict(st.findings))
+        return torch.as_tensor(o)
+
+
+@pytest.mark.parametrize("node", ["start", "end"])
+def test_module_graph_in_simulator(node, monkeypatch):
+    """k24_tri_attn._forward_fn_k24v3 (fused projection, the ending node in place, two 32-row calls, padding) with
+    the kernel in nki.simulate = the same graph with the kernel emulated (rel_l2 <= 1e-3); both vs the fp64 module."""
+    from boltz_neuron import k24_tri_attn as K
+    from boltz_neuron import k24v3_ref as R
+    from test_k24v3_ref import pair, weights
+    x, mask = pair(64, 57)
+    W = {n: t.to(torch.bfloat16) for n, t in weights(x.shape[-1], 1).items()}
+    starting = node == "start"
+    args = (x.to(torch.bfloat16), mask.to(torch.bfloat16), W["ln_w"], W["ln_b"], W["w_tri"], W["w_q"], W["w_k"],
+            W["w_v"], W["w_g"], W["w_o"], starting, 1e9, 4, 32)
+    monkeypatch.setattr(K, "I_CHUNK", 32)
+    sim, emu = _SimKernel(), R.Emulated()
+    monkeypatch.setattr(K, "_kernel_v3", lambda: sim)
+    o_sim = K._forward_fn_k24v3(*args)
+    monkeypatch.setattr(K, "_kernel_v3", lambda: emu)
+    o_emu = K._forward_fn_k24v3(*args)
+    ex = R.exact_module(x, mask, W, starting, 4)
+    assert len(sim.calls) == 2 and all(c["transposed"] is not starting for c in sim.calls)
+    assert sim.findings == [{}, {}], sim.findings
+    assert R.rel_l2(o_sim, o_emu) <= 1e-3, R.rel_l2(o_sim, o_emu)
+    assert R.rel_l2(o_sim, ex) < 2e-2 and R.rel_l2(o_emu, ex) < 2e-2, (R.rel_l2(o_sim, ex), R.rel_l2(o_emu, ex))
