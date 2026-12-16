@@ -7,7 +7,8 @@ Host with the Neuron SDK (nki 0.8), no device:
     ... python scripts/k24v3_sim.py acts --acts ~/k3/acts --rows 4 --top 2
 On a trn2 (the same comparisons with the kernel on a NeuronCore instead of the simulator; no strict checks):
     NEURON_LOGICAL_NC_CONFIG=2 python scripts/k24v3_sim.py acts --device neuron --acts ... --rows 4 --top 2
-(--device neuron is untested on a device as of 2026-12-16; with TORCH_NEURONX_COMPILE_ONLY=1 it only compiles.)
+(--device neuron is untested on a device as of 2026-12-16; with TORCH_NEURONX_COMPILE_ONLY=1 it only compiles. Its
+gate is accuracy only, GATE_EXACT_DEVICE: the engines' exp and bf16 rounding are not the simulator's.)
 
 Per call (one node, a subset of pair rows i incl. padded rows): rel_l2 of the kernel against the emulator (gate 1e-3)
 and against exact(), the emulator's own rel_l2 against exact() (the kernel's must be no worse), the fraction of
@@ -33,6 +34,10 @@ from boltz_neuron import k24v3_kernel as K  # noqa: E402
 H, D = 4, 32
 GATE_EMU = 1e-3
 GATE_EXACT = 1.05          # kernel-vs-exact may exceed the emulator's by at most 5 % (summation-order noise)
+# On a NeuronCore the engines' exp / reciprocal and bf16 rounding are not the simulator's, so the device gate is
+# accuracy only: finite, and rel_l2 vs fp64 exact() at most 2x the emulator's own (v3's emulator is ~0.0018 at 960 on
+# real inputs, cte's ~0.0045, so a pass is at least as accurate as the current kernel). rel_emu is still reported.
+GATE_EXACT_DEVICE = 2.0
 os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
 os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
 
@@ -90,7 +95,7 @@ def on_device(args, starting, **kkw):
     return o.contiguous(), dt, None
 
 
-def compare(o, q, k, v, g_pre, tri, tok, rr, offset=0.0):
+def compare(o, q, k, v, g_pre, tri, tok, rr, offset=0.0, device="sim"):
     emu = R.v3(q, k, v, g_pre, tri, tok, rr, H, shift="row", g_pre=True, offset=offset)
     ex = R.exact(q, k, v, g_pre, tri, tok, rr, H, g_pre=True)
     fin = bool(torch.isfinite(o.float()).all())
@@ -98,7 +103,10 @@ def compare(o, q, k, v, g_pre, tri, tok, rr, offset=0.0):
          "rel_exact": R.rel_l2(o, ex) if fin else float("nan"), "emu_rel_exact": R.rel_l2(emu, ex),
          "max_abs_emu": float((o.double() - emu.double()).abs().max()) if fin else float("nan"),
          "frac_diff_emu": float((o != emu).double().mean())}
-    r["ok"] = bool(fin and r["rel_emu"] <= GATE_EMU and r["rel_exact"] <= GATE_EXACT * r["emu_rel_exact"] + 1e-7)
+    if device == "sim":
+        r["ok"] = bool(fin and r["rel_emu"] <= GATE_EMU and r["rel_exact"] <= GATE_EXACT * r["emu_rel_exact"] + 1e-7)
+    else:
+        r["ok"] = bool(fin and r["rel_exact"] <= GATE_EXACT_DEVICE * r["emu_rel_exact"] + 1e-7)
     return r
 
 
@@ -109,7 +117,7 @@ def run(x, mask, W, starting, rows, strict=True, device="sim", **kkw):
         o, dt, st = simulate(args, starting, strict=strict, **kkw)
     else:
         o, dt, st = on_device(args, starting, **kkw)
-    r = compare(o, q, k, v, g_pre, tri, tok, rr, offset=kkw.get("offset", 0.0))
+    r = compare(o, q, k, v, g_pre, tri, tok, rr, offset=kkw.get("offset", 0.0), device=device)
     r["sim_s" if device == "sim" else "device_s"] = round(dt, 3)
     r["I"] = int(q.shape[0])
     r["device"] = device

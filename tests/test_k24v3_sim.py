@@ -99,6 +99,26 @@ def test_kernel_matches_emulator(J, n_real, node):
     assert r["strict_errors"] == [] and r["strict_warn"] == [], r
 
 
+def test_device_gate_is_accuracy_only():
+    """--device neuron: finite and rel_l2 vs exact() <= GATE_EXACT_DEVICE x the emulator's; rel_emu not gated."""
+    import k24v3_sim as KS
+    from boltz_neuron import k24v3_ref as R
+    from test_k24v3_ref import pair, weights
+    x, mask = pair(64, 60)
+    ins = R.module_inputs(x, mask, weights(x.shape[-1], 0), True, rows=None, g_pre=True)
+    emu = R.v3(*ins, KS.H, shift="row", g_pre=True)
+    ex = R.exact(*ins, KS.H, g_pre=True)
+    near = (emu.double() + 0.5 * (ex.double() - emu.double())).to(emu.dtype)   # off the emulator, closer to exact
+    far = (emu.double() + 3.0 * (emu.double() - ex.double())).to(emu.dtype)     # 4x the emulator's error
+    nan = emu.clone()
+    nan.view(-1)[0] = float("nan")
+    for o, sim_ok, dev_ok in ((emu, True, True), (far, False, False), (nan, False, False)):
+        assert KS.compare(o, *ins)["ok"] is sim_ok
+        assert KS.compare(o, *ins, device="neuron")["ok"] is dev_ok
+    r = KS.compare(near, *ins, device="neuron")
+    assert r["ok"] and r["rel_exact"] <= r["emu_rel_exact"]
+
+
 @pytest.mark.parametrize("kw", [{"unit": "chunk"}, {"pv_bufs": 1, "tp_evict": "alt"},
                                 {"unit": "chunk", "s_bufs": 2, "pv_bufs": 1, "t_bufs": 1, "tp_evict": "act"},
                                 {"unit": "chunk", "pv_bufs": 3}, {"offset": 3.0}, {"bias_add": "pair"},
