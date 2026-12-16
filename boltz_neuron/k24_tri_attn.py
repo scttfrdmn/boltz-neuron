@@ -70,6 +70,25 @@ if V2_BIAS not in ("scaled", "exact"):
 
 _cte = None
 _v2 = None
+
+# K-62 (opt-in, default off): BOLTZ_NEURON_K62=1 replaces the attention_cte fork with the purpose-built packed
+# triangle-attention core (boltz_neuron/k62_tri_attn_kernel.py: 4 rows of one head row-tiled on the PE at partitions
+# 0/32/64/96). BOLTZ_NEURON_K62_BIAS = pe (identity-matmul PSUM init, bf16 bias, default) | evict (fp32 DVE add).
+K62 = os.environ.get("BOLTZ_NEURON_K62", "0") == "1"
+K62_BIAS = os.environ.get("BOLTZ_NEURON_K62_BIAS", "pe").lower()
+K62_PT = os.environ.get("BOLTZ_NEURON_K62_PT", "dman").lower()   # P^T: dman (DMA, static descriptors) | pe | dma
+# Size gate: the packed core is 1.9x faster on-core at J=384 but 1.12x at 704 and 0.86x at 1,024 (PE-instruction bound
+# above ~544), so it serves J <= K62_MAX_N and the attention_cte fork serves larger J.
+K62_MAX_N = int(os.environ.get("BOLTZ_NEURON_K62_MAX_N", "512"))
+# K-62 v3 (tri_attn_shift): no row max and no identity-matmul bias init; softmax shifted by an exact per-row upper bound
+# of the scores (max_k bias' + |q| max_k |k|), fp32 bias added on the Vector Engine. On-core per 64-row call vs the
+# attention_cte fork: 544 1.567 vs 1.823 ms, 704 2.107 vs 2.340, 1,024 2.975 vs 3.093; rel vs fp64 0.0023 (fork 0.008).
+# BOLTZ_NEURON_K62_V3_MIN_N: J at or above which v3 serves instead of v1 (J <= K62_MAX_N) or the fork. 0 = off.
+# EXPERIMENTAL, off by default: inside the module graph v3 was slower (544 end node 35.0 vs 21.4 ms, ic=32 chunks) and the
+# 704 end-node graph fails to compile (NCC_IXRO002 'Undefined SB Memloc ... deconcat', neuronx-cc 2.29). Not shipped.
+K62_V3_MIN_N = int(os.environ.get("BOLTZ_NEURON_K62_V3_MIN_N", "0"))
+
+_k62 = None
 _compiled = {}
 _compiled_v2 = {}
 CALLS = {"k24": 0, "fallback": 0, "v2": 0, "v2_unsupported": 0}
@@ -92,6 +111,43 @@ def _kernel_v2():
         _v2 = wrap_nki(k24v2_attention)
     return _v2
 
+def _k62_kernel():
+    global _k62
+    if _k62 is None:
+        from torch_neuronx import wrap_nki
+        from boltz_neuron.k62_tri_attn_kernel import tri_attn_packed
+        _k62 = wrap_nki(tri_attn_packed)
+    return _k62[LNC]
+
+
+def _k62_v3(J):
+    return K62_V3_MIN_N > 0 and J >= K62_V3_MIN_N
+
+
+def _k62_ok(ic, H, D, J=0):
+    return K62 and D == 32 and ic % 4 == 0 and H % LNC == 0 and (J <= K62_MAX_N or _k62_v3(J))
+
+
+_k62s = None
+
+
+def _k62_call(qT, kT, v, pb, scale, H):
+    """Dispatch one packed call: v3 (shifted softmax) when _k62_v3(J), else v1."""
+    J = qT.shape[-1]
+    if _k62_v3(J):
+        global _k62s
+        if _k62s is None:
+            from torch_neuronx import wrap_nki
+            from boltz_neuron.k62_tri_attn_kernel import tri_attn_shift
+            _k62s = wrap_nki(tri_attn_shift)
+        from boltz_neuron.k62_tri_attn_kernel import shift_bound
+        return _k62s[LNC](qT, kT, v, pb, shift_bound(qT, kT, pb, H, scale), scale=scale)
+    return _k62_kernel()(qT, kT, v, pb, scale=scale, bias_mode=K62_BIAS, pt=K62_PT)
+
+
+def _k62_bias(bias, scale):
+    return (bias / scale).to(torch.float32).contiguous()
+
 
 def _kernel_opts(J):
     """K-25 kernel options for a sequence length J (passed as kernel kwargs, so they are in the compile cache key)."""
@@ -103,6 +159,18 @@ def _kernel_opts(J):
 def _core(q, k, v, bias, scale):
     """q, k, v: [I, H, J, D] (q unscaled); bias [H, J, J] fp32 incl. key mask. -> o [I, H, J, D]."""
     I, H, J, D = q.shape
+    if _k62_ok(min(I, I_CHUNK), H, D, J) and I % min(I, I_CHUNK) == 0:
+
+        pb = _k62_bias(bias, scale)
+        outs = []
+        for i0 in range(0, I, I_CHUNK):
+            i1 = min(I, i0 + I_CHUNK)
+            qb = q[i0:i1].transpose(0, 1).reshape(-1, J, D).transpose(1, 2).contiguous()
+            kb = k[i0:i1].transpose(0, 1).reshape(-1, J, D).transpose(1, 2).contiguous()
+            vb = v[i0:i1].transpose(0, 1).reshape(-1, J, D).contiguous()
+            o = _k62_call(qb, kb, vb, pb, scale, H)
+            outs.append(o.reshape(H, i1 - i0, J, D).transpose(0, 1))
+        return torch.cat(outs, 0) if len(outs) > 1 else outs[0]
     cte = _kernel()[LNC]
     kw = _kernel_opts(J)
     pb = (bias / scale).to(torch.float32)               # kernel computes scale * (QK + bias)
@@ -179,16 +247,28 @@ def _forward_fn_v2(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, starting
     m = mask[0]
     real_rows = m.amax(1) > 0
     bias = tri.float() + (inf * (m.amax(0).float() - 1.0))[None, None, :]
-    q = torch.einsum("cijk,hdk->chijd", xc, w_q.view(H, D, C))           # [nc, H, ic, J, D]
+    k62 = _k62_ok(ic, H, D, J)
+    if k62:
+        q = torch.einsum("cijk,hdk->chidj", xc, w_q.view(H, D, C))       # [nc, H, ic, D, J] (K-62 kernel takes q^T)
+    else:
+        q = torch.einsum("cijk,hdk->chijd", xc, w_q.view(H, D, C))       # [nc, H, ic, J, D]
     v = torch.einsum("cijk,hdk->chijd", xc, w_v.view(H, D, C))
     k = torch.einsum("cijk,hdk->chidj", xc, w_k.view(H, D, C))           # [nc, H, ic, D, J]
     g = torch.sigmoid(torch.einsum("cijk,hdk->chijd", xc, w_g.view(H, D, C)))
     scale = 1.0 / math.sqrt(D)
-    cte = _kernel()[LNC]
-    kw = _kernel_opts(J)
-    pb = (bias / scale).to(torch.float32).contiguous()
     outs = []
-    for c in range(nc):
+    if k62:
+
+        pb = _k62_bias(bias, scale)
+        for c in range(nc):
+            o = _k62_call(q[c].reshape(H * ic, D, J), k[c].reshape(H * ic, D, J), v[c].reshape(H * ic, J, D), pb,
+                          scale, H)
+            outs.append(o.view(1, H, ic, J, D))
+    else:
+        cte = _kernel()[LNC]
+        kw = _kernel_opts(J)
+        pb = (bias / scale).to(torch.float32).contiguous()
+    for c in range(0 if k62 else nc):
         o = cte(q[c].reshape(H * ic, J, D), k[c].reshape(H * ic, D, J), v[c].reshape(H * ic, J, D), scale=scale,
                 causal_mask=False, tp_q=True, tp_k=False, position_bias=pb, bias_heads=H, **kw)
         outs.append(o.view(1, H, ic, J, D))

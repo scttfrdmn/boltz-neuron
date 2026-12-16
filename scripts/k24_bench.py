@@ -112,6 +112,21 @@ KNOBS = (
          note="hilo = bias as hi + lo bf16 parts (needs BIAS_MODE=pe); v1 nodes only (v2 ignores it)"),
     Knob(P + "SPLIT", "veltkamp", ("veltkamp", "bitmask"), ("bitmask",), requires=((P + "BIAS", "hilo"),),
          note="hi/lo split method; only with BIAS=hilo"),
+    # K-62 (upstream d31de12): packed triangle-attention core for J <= K62_MAX_N; the preamble turns it on (trn2, LNC=2)
+    Knob("BOLTZ_NEURON_K62", "1", ("0", "1"), ("0",),
+         note="K-62 packed core (4 rows row-tiled on the PE) for J <= K62_MAX_N, cte above; preamble default 1. "
+              "K62=0 = the cte path at every N"),
+    Knob("BOLTZ_NEURON_K62_BIAS", "pe", ("pe", "evict"), ("evict",), requires=(("BOLTZ_NEURON_K62", "1"),),
+         note="K-62 bias: pe = identity-matmul PSUM init (bf16 bias); evict = fp32 DVE add"),
+    Knob("BOLTZ_NEURON_K62_PT", "dman", ("dman", "pe", "dma"), ("pe", "dma"), requires=(("BOLTZ_NEURON_K62", "1"),),
+         note="K-62 P^T engine: dman = DMA with static descriptors; pe; dma"),
+    Knob("BOLTZ_NEURON_K62_MAX_N", "512", sweep=("1024",), kind="int", lo=0, hi=1 << 20,
+         requires=(("BOLTZ_NEURON_K62", "1"),),
+         note="largest J served by K-62 v1 (upstream: 1.9x on-core at 384, 0.86x at 1,024); 1024 = K-62 at 960"),
+    Knob("BOLTZ_NEURON_K62_V3_MIN_N", "0", sweep=("544",), kind="int", lo=0, hi=1 << 20,
+         requires=(("BOLTZ_NEURON_K62", "1"),),
+         note="K-62 v3 (shifted softmax, no row max, fp32 DVE bias) from this J up; 0 = off. Upstream: experimental, "
+              "slower in the module graph, 704 end node does not compile (NCC_IXRO002)"),
     Knob("NEURON_LOGICAL_NC_CONFIG", "2", ("1", "2"), read="runtime", scope="runtime",
          note="not swept (changes the core layout; K-24 validated at LNC=2); taken from the calling shell"),
     Knob("BOLTZ_NEURON_XLAYER", "1", ("0", "1"), read="patches", scope="trunk",
@@ -151,7 +166,7 @@ def validate(env):
     for name, val in env.items():
         k = BY_ENV.get(name)
         if k is None:
-            if name.startswith(P):
+            if name.startswith((P, "BOLTZ_NEURON_K62")):
                 errs.append(f"{name}: unknown K-24 knob")
             continue
         if k.scope == "trunk":

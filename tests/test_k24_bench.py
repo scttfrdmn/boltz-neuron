@@ -26,10 +26,12 @@ def _src(*parts):
 def test_knob_table_matches_the_code():
     tri = _src("k24_tri_attn.py")
     cte = _src("k24nkilib", "core", "attention", "attention_cte.py")
+    pre = dict(re.findall(r'os\.environ\.setdefault\(\s*"([A-Z0-9_]+)"\s*,\s*"([^"]*)"\s*\)', _src("preamble.py")))
     for name, default in ENV_GET.findall(tri):           # read by k24_tri_attn: defaults are the effective ones
         if name == "BOLTZ_NEURON_STOCK_ABOVE_N":          # K-54 size switch: the bench pins it to 0
             continue
         assert name in B.BY_ENV, name
+        default = pre.get(name, default)                  # the bench applies the preamble (e.g. K-62 on by default)
         assert B.BY_ENV[name].default == default, (name, default)
     for name, default in ENV_GET.findall(cte):
         if name.startswith("NKI_"):
@@ -40,7 +42,7 @@ def test_knob_table_matches_the_code():
         else:   # DGE / PT: the kernel's module default is overwritten from the kernel kwargs on every call
             assert k.read == "trace" and name in (P + "DGE", P + "PT"), name
     assert "_K24_DGE = {" in cte and ".get(k24_dge, None)" in cte and "_K24_PT = k24_pt" in cte
-    mentioned = set(re.findall(r"BOLTZ_NEURON_K24_[A-Z0-9_]*[A-Z0-9]", tri + cte))
+    mentioned = set(re.findall(r"BOLTZ_NEURON_K(?:24_[A-Z0-9_]*[A-Z0-9]|62(?:_[A-Z0-9_]*[A-Z0-9])?)\b", tri + cte))
     assert mentioned <= set(B.BY_ENV), mentioned - set(B.BY_ENV)
     for k in B.KNOBS:
         if k.scope == "module":
@@ -203,7 +205,7 @@ def test_orchestration_with_faked_subprocesses(tmp_path, monkeypatch, capsys):
     assert [w[0]["name"] for w in workers[-2:]] == ["default", "combo"]
     assert workers[-1][0]["env"] == {P + "ROWMAX": "scalar", P + "DGE": "hw"}
     for cfg, env in workers:
-        assert {k: v for k, v in env.items() if k.startswith(P)} == cfg["env"]
+        assert {k: v for k, v in env.items() if k in B.MODULE_ENVS} == cfg["env"]
         assert env["BOLTZ_NEURON_STOCK_ABOVE_N"] == "0" and env["PYTHONPATH"].split(os.pathsep)[0] == B.REPO
         assert env["TORCH_NEURONX_NEFF_CACHE_DIR"] == str(tmp_path / "cache" / cfg["id"] / "neff")
     rows = [json.loads(ln) for ln in open(out)]
@@ -300,7 +302,7 @@ def test_profile_phase_with_faked_capture(tmp_path, monkeypatch):
         n, nd = cmd[cmd.index("--n") + 1], cmd[cmd.index("--nodes") + 1]
         assert cmd[cmd.index("--n") + 2].startswith("--") and cmd[cmd.index("--nodes") + 2].startswith("--")
         assert env["NEURON_RT_INSPECT_OUTPUT_DIR"] == str(root / cfg["id"] / f"n{n}-{nd}")
-        assert {k: v for k, v in env.items() if k.startswith(P)} == cfg["env"]
+        assert {k: v for k, v in env.items() if k in B.MODULE_ENVS} == cfg["env"]
         assert "NKI_DEBUG_INFO" not in env
     rows = [json.loads(ln) for ln in open(root / "profile.jsonl")]
     assert len(rows) == 8 and all(r["bench"] == "k24-profile" and not r.get("error") for r in rows)

@@ -109,6 +109,10 @@ if INSTANCE.startswith("trn2"):
         # K-51: do not keep the confidence module's pae/pde logits (unused at inference; 3.4 GB at 1,024 tokens x 25
         # samples). Restores the 25-sample size limit (1,120 tokens on one core). Outputs byte-identical.
         os.environ.setdefault("BOLTZ_NEURON_DROP_CONF_LOGITS", "1")
+        # K-62: packed triangle-attention core (4 rows row-tiled on the PE) for inputs up to BOLTZ_NEURON_K62_MAX_N (512)
+        # tokens; the attention_cte fork above that. +9% structures/h at 192 tokens, +6% at 384 (ds=1), +5% at 384 x 25
+        # samples; no change from 544 tokens; crystal accuracy unchanged. BOLTZ_NEURON_K62=0 disables.
+        os.environ.setdefault("BOLTZ_NEURON_K62", "1")
         # K-54: above 1,152 tokens the trunk uses the stock op-by-op layers (fewer large tensors live): one core fits
         # 1,408 tokens at 1 sample and 1,312 at 8 again (1,152 / 1,152 on the fast layers). Same results at or below
         # 1,152 (byte-identical). BOLTZ_NEURON_STOCK_ABOVE_N=0 disables.
@@ -326,7 +330,9 @@ def _install_uid_wrap_hook():
     _log("ref_space_uid %256 wrap installed (exact same-residue mask in bf16)")
 
 
-_ASYNC_WRITE = os.environ.get("BOLTZ_NEURON_ASYNC_WRITE", "0") == "1"   # K-41
+# K-41 / K-63: write each prediction on a background thread (byte-identical files). Default on: +9-11% structures/h at
+# 25 samples with 4 workers per trn2 device, ~0 at 1 sample (folding-neuron K-61). BOLTZ_NEURON_ASYNC_WRITE=0 disables.
+_ASYNC_WRITE = os.environ.get("BOLTZ_NEURON_ASYNC_WRITE", "1") == "1"
 _WRITE_POOL = None
 _PENDING = []
 
