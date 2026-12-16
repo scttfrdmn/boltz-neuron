@@ -22,6 +22,8 @@ On trn2 (one NeuronCore, LNC=2):
   python scripts/k24_bench.py --phase summary --out k24.jsonl      # summary of an existing results file
   python scripts/k24_bench.py --phase profile --n 416 960 --reps 2 --warmup 1 --out k24.jsonl
                                                       # device-level traces + neuron-explorer summaries (W2b)
+  python scripts/k24_bench.py --phase gate --gate K24_IMPL=v3 --n 960 --out k24.jsonl
+                                                      # exit 0 only if that config beat default (no device)
 Output: one JSON line per (config, N, node) in --out (ms median / p10 / p90 / min / pipelined, errors vs fp32,
 the knob values the code actually used), and a markdown summary.
 """
@@ -257,6 +259,37 @@ def parse_config(spec):
 
 
 # --------------------------------------------------------------------------------------------- analysis (pure)
+
+def gate(rows, name, ns=None, min_gain=0.01, acc_tol=0.10):
+    """(passed, reason): does config `name` beat default on the rows of N in `ns` (None = all)? The winner rule of
+    analyse(): no errors (a knob the code did not apply is an error), every default cell measured, max rel_l2 vs
+    fp32 <= default's x (1 + acc_tol), and the geometric-mean time ratio < 1 - min_gain. A campaign shell stage runs
+    it after the sweep cells, so a when: {stage, ok} pair can pick the next stages' env unattended (tutorial #79)."""
+    if ns:
+        rows = [r for r in rows if r.get("N") in set(ns)]
+    an = analyse(rows, min_gain, acc_tol)
+    s, base = an["stats"].get(name), an["stats"].get("default")
+    if base is None or not base["ms"]:
+        return False, "no default rows"
+    if s is None:
+        return False, f"no rows for {name}"
+    cells = ", ".join(f"{n} {nd} {s['ms'].get((n, nd), float('nan')):.3f}/{base['ms'][(n, nd)]:.3f} ms"
+                      for n, nd in sorted(base["ms"], key=_cell_key))
+    why = []
+    if s["errors"]:
+        why.append(f"{len(s['errors'])} error(s): {s['errors'][0][:160]}")
+    if not s["complete"]:
+        miss = sorted(set(base["ms"]) - set(s["ratios"]), key=_cell_key)
+        why.append("cells not measured: " + ", ".join(f"{n} {nd}" for n, nd in miss))
+    if s["rel_max"] is not None and not s["acc_ok"]:
+        why.append(f"rel_l2 {s['rel_max']:.3g} > default's x {1 + acc_tol:g}")
+    if s["gmean"] is not None and s["gmean"] >= 1 - min_gain:
+        why.append(f"time ratio {s['gmean']:.3f} >= {1 - min_gain:g}")
+    if s["gmean"] is None and not why:
+        why.append("no timed cells")
+    head = f"time ratio {s['gmean']:.3f}" if s["gmean"] is not None else "no time ratio"
+    return not why, "; ".join(why) if why else f"{head}, rel_l2 {s['rel_max']:.3g} ({cells})"
+
 
 def _cell_key(c):
     return (c[0], NODES.index(c[1]) if c[1] in NODES else 9)
@@ -1067,9 +1100,11 @@ def parser():
     m.add_argument("--worker", metavar="JSON", help=argparse.SUPPRESS)
     m.add_argument("--make-ref", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--quick", action="store_true", help="--cpu-reference-check on fewer shapes")
-    ap.add_argument("--phase", choices=("all", "sweep", "combo", "summary", "profile"), default="all",
+    ap.add_argument("--phase", choices=("all", "sweep", "combo", "summary", "profile", "gate"), default="all",
                     help="sweep: one-at-a-time; combo: winners of the rows in --out; summary: markdown only; "
-                         "profile: device-level traces of default (+ --only / --config) per N and node")
+                         "profile: device-level traces of default (+ --only / --config) per N and node; "
+                         "gate: exit 0 only if --gate's config beats default in --out (see gate())")
+    ap.add_argument("--gate", metavar="NAME", help="gate phase: the configuration that must beat default")
     ap.add_argument("--profile-root", default=None, help="profile phase output (default: <out dir>/k24_profile)")
     ap.add_argument("--explorer", default="neuron-explorer", help="profile phase: neuron-explorer executable")
     ap.add_argument("--nki-debug-info", action="store_true",
@@ -1123,6 +1158,14 @@ def main(argv=None):
     if a.list or a.dry_run:
         return 1 if print_list(a, cfgs, a.dry_run) else 0
     a.md = a.md or os.path.splitext(a.out)[0] + ".md"
+    if a.phase == "gate":
+        if not a.gate:
+            raise SystemExit("--phase gate needs --gate NAME")
+        rows = [r for r in _load_rows(a.out) if r.get("residual", a.residual) == a.residual
+                and r.get("pad", a.pad) == a.pad]
+        ok, why = gate(rows, a.gate, a.n, a.min_gain, a.acc_tol)
+        print(f"[k24-bench] gate {a.gate}: {'PASS' if ok else 'FAIL'}: {why}", flush=True)
+        return 0 if ok else 1
     if a.phase == "summary":
         rows = _load_rows(a.out)
         md = markdown(rows, analyse(rows, a.min_gain, a.acc_tol))

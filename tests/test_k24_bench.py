@@ -161,6 +161,35 @@ def test_combo_drops_conflicting_winner():
     assert an["combo_env"] == {P + "BIAS": "hilo"} and an["combo"] is None   # already measured
 
 
+def test_gate_passes_only_a_complete_accurate_faster_config(tmp_path, capsys):
+    v3 = {P + "IMPL": "v3"}
+    rows = _rows({
+        "default": ({}, None, 1.0, None, None),
+        "K24_IMPL=v3": (v3, P + "IMPL", {960: 0.55, 416: 1.0}, None, None),
+        "slow": (v3, "custom", 0.995, None, None),
+        "worse": (v3, "custom", 0.5, 0.03, None),
+        "broken": (v3, "custom", 0.5, None, "knob not applied: {'impl': ['v3', 'cte']}"),
+    }, ns=(416, 960))
+    ok, why = B.gate(rows, "K24_IMPL=v3", [960])
+    assert ok and why.startswith("time ratio 0.550") and "960 start 5.500/10.000 ms" in why
+    assert not B.gate(rows, "K24_IMPL=v3", [416])[0]                    # equal time at 416
+    assert "time ratio 0.995" in B.gate(rows, "slow", [960])[1]
+    assert "rel_l2 0.03" in B.gate(rows, "worse", [960])[1]
+    assert "knob not applied" in B.gate(rows, "broken", [960])[1]
+    part = [r for r in rows if not (r["config"] == "K24_IMPL=v3" and r["node"] == "end")]
+    assert "cells not measured: 960 end" in B.gate(part, "K24_IMPL=v3", [960])[1]
+    assert B.gate(rows, "nope", [960]) == (False, "no rows for nope")
+    assert B.gate([r for r in rows if r["config"] != "default"], "K24_IMPL=v3")[1] == "no default rows"
+    out = tmp_path / "k.jsonl"
+    out.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert B.main(["--phase", "gate", "--gate", "K24_IMPL=v3", "--n", "960", "--out", str(out)]) == 0
+    assert "gate K24_IMPL=v3: PASS" in capsys.readouterr().out
+    assert B.main(["--phase", "gate", "--gate", "slow", "--n", "960", "--out", str(out)]) == 1
+    assert B.main(["--phase", "gate", "--gate", "K24_IMPL=v3", "--out", str(tmp_path / "none.jsonl")]) == 1
+    with pytest.raises(SystemExit, match="needs --gate"):
+        B.main(["--phase", "gate", "--out", str(out)])
+
+
 def test_list_needs_no_torch():
     code = ("import sys, runpy; sys.modules['torch'] = None; sys.argv = ['k24_bench.py', '--list']; "
             f"runpy.run_path({SCRIPT!r}, run_name='__main__')")
