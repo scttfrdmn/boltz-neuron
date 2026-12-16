@@ -262,6 +262,68 @@ def test_tail_plus_pro_prologue_by_tail_mode(n, tail, calls, clean, monkeypatch)
     assert seen == calls
 
 
+def _msa_case(n):
+    from boltz.model.modules.trunkv2 import MSALayer
+
+    g, z, mask2 = _inputs(n, torch.float32)
+    torch.manual_seed(n)
+    lay = MSALayer(64, C, 0.0, 0.0).eval().bfloat16()
+    s_msa = 3
+    m = torch.randn(1, s_msa, n, 64, generator=g).bfloat16()
+    msa_mask = torch.ones(1, s_msa, n).bfloat16()
+    tr, op, to = lay.msa_transition, lay.outer_product_mean, lay.pairformer_layer.tri_mul_out
+    return (m, z.bfloat16(), msa_mask, mask2.bfloat16(), tr.norm.weight, tr.norm.bias, tr.fc1.weight,
+            tr.fc2.weight, tr.fc3.weight, op.norm.weight, op.norm.bias, op.proj_a.weight, op.proj_b.weight,
+            op.proj_o.weight, op.proj_o.bias, to.norm_in.weight, to.norm_in.bias, to.p_in.weight, to.g_in.weight)
+
+
+@pytest.mark.parametrize("msa,calls", (("stock", {}), ("nki", {"trimul_prologue": 1})))
+@pytest.mark.parametrize("n", (32, 64))
+def test_msa_graph_prologue_by_msa_mode(n, msa, calls, clean, monkeypatch):
+    """msa=stock (default): `_msa_mtr_opm_pro` keeps the replaced prologue (window 11: the NKI prologue inside made the
+    graph 18 ms slower per call at T1061) through the same code object; msa=nki: the kernel prologue. Same values."""
+    seen = {}
+    monkeypatch.setattr(T, "_DEVICE_TYPES", ("cpu",))
+    stock_msa = P._msa_mtr_opm_pro
+    T.install(kernels=emulated_kernels(dict(clean), seen), msa=msa)
+    if msa == "stock":
+        assert P._msa_mtr_opm_pro is not stock_msa and P._msa_mtr_opm_pro.__wrapped__ is stock_msa
+        assert P._msa_mtr_opm_pro.__code__ is stock_msa.__code__            # stock's graph and source locations
+        assert P._msa_mtr_opm_pro.__globals__["_tm_prologue"] is clean["_tm_prologue"]
+    else:
+        assert P._msa_mtr_opm_pro is stock_msa
+    args = _msa_case(n)
+    with torch.no_grad():
+        new = P._msa_mtr_opm_pro(*args)
+        T.uninstall()
+        assert P._msa_mtr_opm_pro is stock_msa
+        ref = P._msa_mtr_opm_pro(*args)
+    for r, x in zip(ref, new):
+        assert torch.equal(r, x)
+    assert seen == calls
+
+
+@pytest.mark.parametrize("env,mode", ((None, "stock"), ("nki", "nki"), ("stock", "stock")))
+def test_msa_env_selects_mode(env, mode, clean, monkeypatch):
+    monkeypatch.setattr(T, "_nki_kernels", lambda lnc: emulated_kernels(dict(clean), {}))
+    monkeypatch.setenv(FLAG, "1")
+    if env is None:
+        monkeypatch.delenv("BOLTZ_NEURON_TRIMUL_NKI_MSA", raising=False)
+    else:
+        monkeypatch.setenv("BOLTZ_NEURON_TRIMUL_NKI_MSA", env)
+    installed = {"patches": []}
+    sp_tuning.apply(installed, "sampler-inner")
+    assert f"_msa_mtr_opm_pro prologue {mode};" in installed["patches"][0]
+    assert ("_msa_mtr_opm_pro" in P._sp_trimul_nki_orig) == (mode == "stock")
+    T.uninstall()
+
+
+def test_msa_mode_invalid(clean):
+    with pytest.raises(ValueError):
+        T.install(kernels=emulated_kernels(dict(clean), {}), msa="split")
+    assert T.KERNELS == {} and P._msa_mtr_opm_pro.__module__ == P.__name__
+
+
 def test_tail_mode_default_is_stock_and_kernels_still_run_elsewhere(clean, emulated):
     """Default install: the XLAYER tail graph uses the previous prologue; `_tm_prologue` / `_tm_mid` use the kernels."""
     assert P._tail_plus_pro.__module__ == T.__name__

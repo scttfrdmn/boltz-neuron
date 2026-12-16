@@ -89,6 +89,16 @@ at N = 960 (20-target rows: 1.000x the tuned row; T1061 +0.8 %). Hence BOLTZ_NEU
     nki              the NKI prologue inside `_tail_plus_pro` as well (the 2026-12-10 behaviour).
 Read once, at install.
 
+The MSA layer's fused graph `_msa_mtr_opm_pro` (MSA transition + outer product mean + the trimul_out prologue, K-52;
+16 calls per prediction) has the same problem: it calls the module-global `_tm_prologue`, so with the kernels installed
+it ran the NKI prologue inside its graph. Window 11's T1061 trace has that graph at 135.6 ms per call, against 117.5 ms
+before the kernels (+0.29 s per prediction; tutorial #79). Hence BOLTZ_NEURON_TRIMUL_NKI_MSA:
+    stock (default)  `_msa_mtr_opm_pro` keeps the previous prologue: the same code object with the replaced
+                     `_tm_prologue` bound in its globals, so the traced graph and its source locations should be the
+                     stock graph's (expected: the pre-kernel NEFF cache entry; to be confirmed by the next off-box warm).
+    nki              the NKI prologue inside `_msa_mtr_opm_pro` (window 11's behaviour).
+Read once, at install.
+
 Dispatch: the replaced graph functions run the kernels only for neuron tensors with B = 1, bf16 inputs and
 weights, c = D = 128 and N*N a multiple of 128; anything else (CPU tensors, fp32, other shapes) runs the function
 that was installed before (stock, or BOLTZ_NEURON_TRIMUL_LAYOUT's prologue), so CPU behaviour is unchanged. The
@@ -109,6 +119,8 @@ _SLOTS = ("_tm_prologue", "_tm_epilogue", "_tm_epilogue_res", "_tm_mid")
 _ORIG = "_sp_trimul_nki_orig"
 _TAIL = "_tail_plus_pro"        # the XLAYER graph: layer tail + the next trimul_out prologue (patches.py K-52)
 TAIL_MODES = ("stock", "nki")
+_MSA = "_msa_mtr_opm_pro"     # the MSA layer graph: MSA transition + OPM + trimul_out prologue (K-52)
+MSA_MODES = ("stock", "nki")
 C_SUPPORTED = 128
 
 # Kernel provider: name -> callable taking the kernels' flat tensors, set by install(): LNC-indexed wrap_nki callers
@@ -209,6 +221,20 @@ def make_tail_plus_pro(mod, prologue):
     return tail_plus_pro
 
 
+def with_prologue(fn, prologue):
+    """`fn` (a patches graph function that calls the module-global `_tm_prologue`) with `prologue` bound in its place.
+    Same code object, so Dynamo traces stock's graph with stock's source locations. Globals are a snapshot taken at
+    install; the compiled-graph caches are shared dict objects."""
+    import types
+    g = dict(fn.__globals__)
+    g["_tm_prologue"] = prologue
+    new = types.FunctionType(fn.__code__, g, fn.__name__, fn.__defaults__, fn.__closure__)
+    new.__kwdefaults__, new.__qualname__, new.__doc__ = fn.__kwdefaults__, fn.__qualname__, fn.__doc__
+    new.__module__ = fn.__module__
+    new.__wrapped__ = fn
+    return new
+
+
 def _patch_modules():
     mods = []
     for name in ("patches", "boltz_neuron.patches"):
@@ -221,15 +247,18 @@ def _patch_modules():
     return mods
 
 
-def install(kernels=None, mid="split", tail="stock"):
+def install(kernels=None, mid="split", tail="stock", msa="stock"):
     """Replace the four trimul graph functions in every loaded patches copy; return how many copies were patched.
     `kernels`: name -> callable (default: the NKI kernels at this process's LNC; ImportError without the SDK).
     `mid`: how `_tm_mid` runs (make_slots). `tail`: "stock" = `_tail_plus_pro` keeps the previous prologue inside
-    its graph (faster on the device, see the module docstring); "nki" = the NKI prologue there too."""
+    its graph (faster on the device, see the module docstring); "nki" = the NKI prologue there too. `msa`: the same
+    choice for the MSA layer graph `_msa_mtr_opm_pro`."""
     if mid not in MID_MODES:
         raise ValueError(f"mid={mid!r}: one of {MID_MODES}")
     if tail not in TAIL_MODES:
         raise ValueError(f"tail={tail!r}: one of {TAIL_MODES}")
+    if msa not in MSA_MODES:
+        raise ValueError(f"msa={msa!r}: one of {MSA_MODES}")
     if kernels is None:
         kernels = _nki_kernels(int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2") or "2"))
     KERNELS.clear()
@@ -240,11 +269,15 @@ def install(kernels=None, mid="split", tail="stock"):
             orig = {s: getattr(mod, s) for s in _SLOTS}
             if tail == "stock" and hasattr(mod, _TAIL):
                 orig[_TAIL] = getattr(mod, _TAIL)
+            if msa == "stock" and hasattr(mod, _MSA):
+                orig[_MSA] = getattr(mod, _MSA)
             setattr(mod, _ORIG, orig)
             for s, fn in make_slots(orig, mid).items():
                 setattr(mod, s, fn)
             if _TAIL in orig:
                 setattr(mod, _TAIL, make_tail_plus_pro(mod, orig["_tm_prologue"]))
+            if _MSA in orig:
+                setattr(mod, _MSA, with_prologue(orig[_MSA], orig["_tm_prologue"]))
             for c in _CACHES:
                 getattr(mod, c, {}).clear()
         n += 1
@@ -273,7 +306,9 @@ def uninstall():
 def _install(value: str) -> str:
     mid = "fused" if value.strip().lower() == "fused" else "split"
     tail = os.environ.get("BOLTZ_NEURON_TRIMUL_NKI_TAIL", "stock").strip().lower() or "stock"
-    n = install(mid=mid, tail=tail)
+    msa = os.environ.get("BOLTZ_NEURON_TRIMUL_NKI_MSA", "stock").strip().lower() or "stock"
+    n = install(mid=mid, tail=tail, msa=msa)
     return (f"split trimul prologue/epilogue/_tm_mid -> NKI kernels (_tm_mid {mid}; _tail_plus_pro prologue {tail}; "
+            f"_msa_mtr_opm_pro prologue {msa}; "
             f"LNC={os.environ.get('NEURON_LOGICAL_NC_CONFIG', '2')}; neuron bf16 c=128 only, else the previous path; "
             f"{n} patches module(s))")
