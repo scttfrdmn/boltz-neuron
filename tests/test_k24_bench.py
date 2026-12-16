@@ -30,6 +30,8 @@ def test_knob_table_matches_the_code():
     for name, default in ENV_GET.findall(tri):           # read by k24_tri_attn: defaults are the effective ones
         if name == "BOLTZ_NEURON_STOCK_ABOVE_N":          # K-54 size switch: the bench pins it to 0
             continue
+        if name == "TORCH_NEURONX_COMPILE_ONLY":           # the SDK's off-box mode, not a knob (mask check only)
+            continue
         assert name in B.BY_ENV, name
         default = pre.get(name, default)                  # the bench applies the preamble (e.g. K-62 on by default)
         assert B.BY_ENV[name].default == default, (name, default)

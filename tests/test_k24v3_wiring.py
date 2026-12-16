@@ -171,3 +171,18 @@ def test_bench_expected_matches_effective(tri, env, J, start, impl, unit):
     eff, exp = B._effective(K, start, J), B._expected(env, J, start)
     assert {k: (exp[k], eff[k]) for k in exp if k in eff and eff[k] != exp[k]} == {}
     assert (eff["impl"], eff["v3_unit"]) == (impl, unit)
+
+
+def test_compile_only_assumes_the_pair_mask(tri, monkeypatch):
+    """TORCH_NEURONX_COMPILE_ONLY=1: device tensors hold placeholder data (the mask check read garbage and k24_bench fell
+    back to stock attention off-box, 2026-12-16), so a device mask counts as Boltz's outer-product pair mask and the
+    warm compiles the K-24 graphs the device runs. CPU masks are still checked."""
+    bad = torch.ones(1, 8, 8)
+    bad[0, 2, 3] = 0                                     # not an outer product
+    dev = torch.empty(1, 8, 8, device="meta")            # stands in for a device tensor (no data)
+    monkeypatch.setenv("TORCH_NEURONX_COMPILE_ONLY", "1")
+    K = tri()
+    assert K._is_outer_product(dev) and not K._is_outer_product(bad) and K._is_outer_product(torch.ones(1, 8, 8))
+    monkeypatch.delenv("TORCH_NEURONX_COMPILE_ONLY")
+    K = tri()
+    assert not K._COMPILE_ONLY and not K._is_outer_product(bad)

@@ -471,6 +471,11 @@ def _graph_fn(starting, J, H, D, inf=1e9):
 
 
 _outer_cache = {}
+# Off-box compile-only runs (TORCH_NEURONX_COMPILE_ONLY=1, tutorial #134) give device tensors placeholder data, so the
+# device->host check below would read garbage (measured 2026-12-16: k24_bench at 960 fell back to stock attention,
+# compiling graphs the device never runs). There a device mask is taken to be Boltz's token pair mask (an outer
+# product: every trunk / MSA / template / confidence layer); CPU masks are still checked.
+_COMPILE_ONLY = os.environ.get("TORCH_NEURONX_COMPILE_ONLY", "0") == "1"
 
 
 def _is_outer_product(mask):
@@ -478,6 +483,8 @@ def _is_outer_product(mask):
     tensor (all trunk/MSA/template/confidence layers share one mask tensor), so the device->host check runs once."""
     # Keyed on the tensor object (kept alive by the cache, so its id cannot be reused). Masks are not modified in
     # place in Boltz inference, and inference tensors have no version counter.
+    if _COMPILE_ONLY and mask.device.type != "cpu":
+        return True
     key = id(mask)
     r = _outer_cache.get(key)
     if r is None or r[1] is not mask:
