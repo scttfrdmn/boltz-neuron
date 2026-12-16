@@ -105,6 +105,11 @@ def test_parse_config():
     assert c["name"] == "wide" and c["env"] == {P + "I_CHUNK": "104", P + "PT": "pe"} and c["knob"] == "custom"
     assert B.parse_config("K24_ROWMAX=scalar")["name"] == "K24_ROWMAX=scalar"
     assert B.parse_config("K24_PT=")["env"] == {}
+    c = B.parse_config("v3all:K24_IMPL=v3,K62_MAX_N=0,K62=1")          # K-62 short names expand too
+    assert c["env"] == {P + "IMPL": "v3", "BOLTZ_NEURON_K62_MAX_N": "0", "BOLTZ_NEURON_K62": "1"}
+    for k in B.build_matrix():                                           # matrix names round-trip (',' for '+')
+        if k["name"] != "default":
+            assert B.parse_config(k["name"].replace("+", ","))["env"] == k["env"], k["name"]
 
 
 def _rows(spec, ns=(256, 416), rel=0.02):

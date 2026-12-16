@@ -149,8 +149,9 @@ def short(env):
 
 
 def expand(name):
+    """Short knob name -> env name (inverse of short() for the module knobs: K24_*, K62, K62_*)."""
     name = name.strip()
-    return "BOLTZ_NEURON_" + name if name.startswith("K24_") else name
+    return "BOLTZ_NEURON_" + name if name.startswith("K24_") or name == "K62" or name.startswith("K62_") else name
 
 
 def config_id(env):
