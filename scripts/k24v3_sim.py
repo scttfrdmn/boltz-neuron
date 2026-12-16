@@ -5,6 +5,9 @@ Host with the Neuron SDK (nki 0.8), no device:
 
     NEURON_PLATFORM_TARGET_OVERRIDE=trn2 NEURON_LOGICAL_NC_CONFIG=2 python scripts/k24v3_sim.py synthetic
     ... python scripts/k24v3_sim.py acts --acts ~/k3/acts --rows 4 --top 2
+On a trn2 (the same comparisons with the kernel on a NeuronCore instead of the simulator; no strict checks):
+    NEURON_LOGICAL_NC_CONFIG=2 python scripts/k24v3_sim.py acts --device neuron --acts ... --rows 4 --top 2
+(--device neuron is untested on a device as of 2026-12-16; with TORCH_NEURONX_COMPILE_ONLY=1 it only compiles.)
 
 Per call (one node, a subset of pair rows i incl. padded rows): rel_l2 of the kernel against the emulator (gate 1e-3)
 and against exact(), the emulator's own rel_l2 against exact() (the kernel's must be no worse), the fraction of
@@ -41,7 +44,8 @@ def kernel_args(q, k, v, g_pre, tri, tok, rr, starting):
     tri = tri.to(torch.bfloat16)
     if not starting:
         qkvg, tri = qkvg.transpose(0, 1).contiguous(), tri.transpose(0, 1).contiguous()
-    return qkvg.contiguous(), tri.contiguous(), tok.float().view(1, -1).contiguous(), rr.float().view(1, -1).contiguous()
+    return (qkvg.contiguous(), tri.contiguous(), tok.float().view(1, -1).contiguous(),
+            rr.float().view(1, -1).contiguous())
 
 
 def simulate(args, starting, strict=True, **kkw):
@@ -61,6 +65,31 @@ def simulate(args, starting, strict=True, **kkw):
     return o.contiguous(), dt, st
 
 
+_DEV = {}
+
+
+def on_device(args, starting, **kkw):
+    """The kernel on a NeuronCore: torch_neuronx.wrap_nki inside a one-call torch.compile graph, as k24_tri_attn
+    calls it (one graph per node, kwargs and shapes)."""
+    import torch_neuronx
+    key = (starting, json.dumps(kkw, sort_keys=True), tuple(tuple(a.shape) for a in args))
+    fn = _DEV.get(key)
+    if fn is None:
+        kern = torch_neuronx.wrap_nki(K.k24v3_attention)[int(os.environ["NEURON_LOGICAL_NC_CONFIG"])]
+
+        def call(qkvg, tri, tok, rows):
+            return kern(qkvg, tri, tok, rows, scale=1.0 / math.sqrt(D), transposed=not starting, **kkw)
+
+        fn = _DEV[key] = torch.compile(call, backend="neuron", fullgraph=True, dynamic=False)
+    dev = torch.device("neuron")
+    t = time.time()
+    o = fn(*(a.to(dev) for a in args)).cpu()
+    dt = time.time() - t
+    if not starting:
+        o = o.transpose(0, 1)
+    return o.contiguous(), dt, None
+
+
 def compare(o, q, k, v, g_pre, tri, tok, rr, offset=0.0):
     emu = R.v3(q, k, v, g_pre, tri, tok, rr, H, shift="row", g_pre=True, offset=offset)
     ex = R.exact(q, k, v, g_pre, tri, tok, rr, H, g_pre=True)
@@ -73,13 +102,17 @@ def compare(o, q, k, v, g_pre, tri, tok, rr, offset=0.0):
     return r
 
 
-def run(x, mask, W, starting, rows, strict=True, **kkw):
+def run(x, mask, W, starting, rows, strict=True, device="sim", **kkw):
     q, k, v, g_pre, tri, tok, rr = R.module_inputs(x, mask, W, starting, rows=rows, g_pre=True)
     args = kernel_args(q, k, v, g_pre, tri, tok, rr, starting)
-    o, dt, st = simulate(args, starting, strict=strict, **kkw)
+    if device == "sim":
+        o, dt, st = simulate(args, starting, strict=strict, **kkw)
+    else:
+        o, dt, st = on_device(args, starting, **kkw)
     r = compare(o, q, k, v, g_pre, tri, tok, rr, offset=kkw.get("offset", 0.0))
-    r["sim_s"] = round(dt, 1)
+    r["sim_s" if device == "sim" else "device_s"] = round(dt, 3)
     r["I"] = int(q.shape[0])
+    r["device"] = device
     if st is not None:
         err = st.errors()
         r["strict_errors"] = [f"{a} {b} l.{c}: {d} x{n}" for (a, b, c, d), n in sorted(err.items())]
@@ -103,7 +136,7 @@ def synthetic(ns):
         for node in ns.nodes:
             for kv in ns.variants:
                 kkw = json.loads(kv) if kv else {}
-                r = run(x, mask, W, node == "start", rows, strict=not ns.no_strict, **kkw)
+                r = run(x, mask, W, node == "start", rows, strict=not ns.no_strict, device=ns.device, **kkw)
                 r.update(set="synthetic", J=J, node=node, kw=kkw)
                 out.append(r)
                 print(json.dumps(r), flush=True)
@@ -124,7 +157,7 @@ def acts(ns):
         rows = torch.tensor(sorted(set(rows_for(J, n, ns.rows).tolist()) | set(top)))
         for kv in ns.variants:
             kkw = json.loads(kv) if kv else {}
-            r = run(x, mask, d["W"], d["starting"], rows, strict=not ns.no_strict, **kkw)
+            r = run(x, mask, d["W"], d["starting"], rows, strict=not ns.no_strict, device=ns.device, **kkw)
             r.update(set=f"{d['target']} {d['name'].replace('_module', '').replace('.pairformer_layer', '')}",
                      J=J, n=n, node="start" if d["starting"] else "end", rows=rows.tolist(), kw=kkw)
             out.append(r)
@@ -142,6 +175,8 @@ def main():
         p.add_argument("--no-strict", action="store_true")
         p.add_argument("--json", default="")
         p.add_argument("--threads", type=int, default=8)
+        p.add_argument("--device", choices=("sim", "neuron"), default="sim",
+                       help="sim = nki.simulate under SimStrict; neuron = the kernel on a NeuronCore (trn2)")
         if name == "synthetic":
             p.add_argument("--j", type=int, nargs="+", default=[32, 64, 416, 960])
             p.add_argument("--nodes", nargs="+", default=["start", "end"])

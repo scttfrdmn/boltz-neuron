@@ -64,7 +64,24 @@ def compile_kernel(a):
     os.makedirs(out, exist_ok=True)
     B, J, D, H = a.heads * a.rows, a.j, a.d, a.heads
     bf = ml_dtypes.bfloat16
-    if a.impl == "v2":
+    if a.impl == "v3":
+        # K-24 v3 (boltz_neuron/k24v3_kernel.py): qkvg [I, J, 4 H D] (end node: [J, I, 4 H D]) bf16, tri [J, J, H]
+        # bf16, tok [1, J] / rows [1, I] fp32; one call = --rows pair rows of one node
+        from boltz_neuron.k24v3_kernel import k24v3_attention
+        I, F, tr = a.rows, 4 * H * D, a.node == "end"
+        args = (np.zeros((J, I, F) if tr else (I, J, F), bf), np.zeros((J, J, H), bf), np.ones((1, J), np.float32),
+                np.ones((1, I), np.float32))
+        kw = dict(scale=1.0 / math.sqrt(D), transposed=tr, dge=a.dge, **json.loads(a.v3_kw))
+        fn = k24v3_attention
+    elif a.impl == "k62v3":
+        # K-62 v3 core (k62_tri_attn_kernel.tri_attn_shift): qT, kT [B, D, J], v [B, J, D] bf16, bias [H, J, J] and
+        # shift [B, J] fp32
+        from boltz_neuron.k62_tri_attn_kernel import tri_attn_shift
+        args = (np.zeros((B, D, J), bf), np.zeros((B, D, J), bf), np.zeros((B, J, D), bf),
+                np.zeros((H, J, J), np.float32), np.zeros((B, J), np.float32))
+        kw = dict(scale=1.0 / math.sqrt(D), dge=a.dge)
+        fn = tri_attn_shift
+    elif a.impl == "v2":
         # K-24 v2 (boltz_neuron/k24v2_kernel.py): qT, kT [B, D, J], v [B, J, D], negm [B, 1, J], biasT [H, J, J] bf16
         from boltz_neuron.k24v2_kernel import k24v2_attention
         args = (np.zeros((B, D, J), bf), np.zeros((B, D, J), bf), np.zeros((B, J, D), bf), np.zeros((B, 1, J), bf),
@@ -86,6 +103,7 @@ def compile_kernel(a):
     compile_bir_to_neff(opts, nir, input_arrays=[], argument_names=[s.name for s in nir.descriptor.input_specs],
                         output_arg_names=[s.name for s in nir.descriptor.output_specs])
     meta = {"impl": a.impl, "v2_kw": json.loads(a.v2_kw) if a.impl == "v2" else None,
+            "v3_kw": json.loads(a.v3_kw) if a.impl == "v3" else None, "node": a.node, "rows": a.rows,
             "J": J, "B": B, "D": D, "H": H, "lnc": a.lnc, "dge": a.dge, "pt": a.pt if a.impl != "v2" else "-",
             "tp_out": a.tp_out,
             "mac_count_nki": nir.mac_count, "scheduling": nir.scheduling, "allocation": nir.allocation,
@@ -152,6 +170,29 @@ def _critical_path(ev):
     return dict(acc), dict(acc_edge)
 
 
+# Device calibration (tutorial #79 design draft, from the cte device profile at N = 960): PE ~40 ns per matmul plus
+# 0.42 ns per moving column, ACT ~1.4 ns per element per lane, both per core. Applied per instruction to the perf_sim
+# events (all PE instructions incl. transposes; all ACT instructions, the exp rate standing in for copies). Busy time
+# of one engine, not a makespan: it assumes the other engines and the DMA keep up.
+CAL_PE_NS, CAL_PE_COL_NS, CAL_ACT_ELEM_NS = 40.0, 0.42, 1.4
+
+
+def _free_elems(ap):
+    """Free-dim element count per partition of the first access pattern ('[{[p_stride,P],[s,n],...}]')."""
+    grp = re.findall(r"\{([^{}]*)\}", ap or "")
+    if not grp:
+        return 0
+    dims = [int(n) for _, n in re.findall(r"\[(-?\d+),(\d+)\]", grp[0])]
+    return math.prod(dims[1:]) if len(dims) > 1 else 1
+
+
+def calibrated(ev):
+    pe = [_free_elems(e.get("output_aps")) for e in ev.get("Tensor0", [])]
+    act = [_free_elems(e.get("output_aps")) for e in ev.get("Scalar0", [])]
+    return {"PE_ns": sum(CAL_PE_NS + CAL_PE_COL_NS * c for c in pe), "PE_moving_cols": sum(pe),
+            "ACT_ns": CAL_ACT_ELEM_NS * sum(act), "ACT_elems_per_lane": sum(act)}
+
+
 def analyze(d, nc="nc00", top=6):
     pj = sorted(glob.glob(os.path.join(d, f"perf_sim.{nc}_sg00.*.json")))
     if not pj:
@@ -211,7 +252,7 @@ def analyze(d, nc="nc00", top=6):
                       for k, v in sorted(by.items(), key=lambda kv: -kv[1][1])[:top]]
         engines[LABEL[eng]] = row
     res = {"dir": d, "nc": nc, "perf_sim_json": os.path.basename(pj[0]), "makespan_ns": makespan,
-           "perf_sim_at_end_ns": est, "engines": engines}
+           "perf_sim_at_end_ns": est, "engines": engines, "calibrated": calibrated(ev)}
     res["critical_path_ns"], res["critical_path_by_edge_ns"] = _critical_path(ev)
     mp = os.path.join(d, "k24_meta.json")
     if os.path.exists(mp):
@@ -239,6 +280,10 @@ def report(res):
             ring = f" ring {t['ring_ns'] / 1e3:.1f} us" if "ring_ns" in t else ""
             print(f"         {t['opcode']:22s} n={t['n']:6d} {t['ns'] / 1e3:8.1f} us mean {t['mean_ns']:5d} ns{ring}  "
                   f"{t['src']}")
+    cal = res.get("calibrated") or {}
+    if cal:
+        print(f"   calibrated busy (us, one core): PE {cal['PE_ns'] / 1e3:.1f} (40 ns + 0.42 ns/col), "
+              f"ACT {cal['ACT_ns'] / 1e3:.1f} (1.4 ns/elem/lane); DVE / Pool / DMA: perf_sim only")
     print(f"   critical path (us): " + ", ".join(f"{k} {v / 1e3:.1f}" for k, v in
                                                sorted(res["critical_path_ns"].items(), key=lambda kv: -kv[1])))
     print(f"   critical path by bound edge (us): " + ", ".join(
@@ -261,11 +306,15 @@ def _dma_descriptors(txt):
 def table(results):
     print(f"{'dir':16s} {'J':>5s} {'dge':4s} {'pt':3s} {'knobs':18s} {'sim_us':>7s} | occupied % of makespan: "
           f"{'PE':>5s} {'DVE':>5s} {'ACT':>5s} {'Pool':>5s} {'DMAr':>5s} | {'PE_n':>6s} {'DVE_n':>6s} {'ACT_n':>5s} "
-          f"{'DMA_n':>5s} {'desc_k':>6s} {'tpos_k':>6s}")
+          f"{'DMA_n':>5s} {'desc_k':>6s} {'tpos_k':>6s} | calibrated us: {'PE':>6s} {'ACT':>6s}")
     for r in results:
         m, e = r.get("meta", {}), r["engines"]
         knobs = ("v2" + "".join(f",{k}={v}" for k, v in (m.get("v2_kw") or {}).items()) + ";"
                  if m.get("impl") == "v2" else "")
+        if m.get("impl") == "v3":
+            knobs = f"v3 {m.get('node')}" + "".join(f",{k}={v}" for k, v in (m.get("v3_kw") or {}).items()) + ";"
+        elif m.get("impl") == "k62v3":
+            knobs = "k62v3;"
         knobs += ",".join(f"{k[len('BOLTZ_NEURON_K24_'):]}={v}" for k, v in sorted(m.get("env", {}).items())
                          if k not in ("BOLTZ_NEURON_K24_DGE", "BOLTZ_NEURON_K24_PT")) + (",TPOUT" if m.get("tp_out")
                                                                                           else "")
@@ -275,7 +324,8 @@ def table(results):
               + " ".join(f"{100 * e[k]['occupied_frac']:5.1f}" for k in ("PE", "DVE", "ACT", "Pool"))
               + f" {100 * e['DMA']['ring_busy_frac']:5.1f} | {e['PE']['instructions']:6d} {e['DVE']['instructions']:6d} "
               f"{e['ACT']['instructions']:5d} {e['DMA']['instructions']:5d} {dd.get('total', 0) // 1000:6d} "
-              f"{dd.get('transpose', 0) // 1000:6d}")
+              f"{dd.get('transpose', 0) // 1000:6d} | {'':15s}{r['calibrated']['PE_ns'] / 1e3:6.1f} "
+              f"{r['calibrated']['ACT_ns'] / 1e3:6.1f}")
 
 
 DEVICE_FIELDS = ("total_time", "tensor_engine_active_time_percent", "vector_engine_active_time_percent",
@@ -340,9 +390,12 @@ def main(argv=None):
     c.add_argument("--dge", default=os.environ.get("BOLTZ_NEURON_K24_DGE", "none"))
     c.add_argument("--pt", default=os.environ.get("BOLTZ_NEURON_K24_PT", "dma"))
     c.add_argument("--tp-out", action="store_true")
-    c.add_argument("--impl", choices=("cte", "v2"), default="cte",
-                   help="cte: vendored attention_cte (current K-24); v2: boltz_neuron/k24v2_kernel.py (K-24 v2)")
+    c.add_argument("--impl", choices=("cte", "v2", "v3", "k62v3"), default="cte",
+                   help="cte: vendored attention_cte (current K-24); v2: boltz_neuron/k24v2_kernel.py (K-24 v2); "
+                        "v3: boltz_neuron/k24v3_kernel.py (K-24 v3, --node); k62v3: K-62 tri_attn_shift core")
     c.add_argument("--v2-kw", default="{}", help="v2 kernel kwargs as JSON, e.g. '{\"group\": 2, \"lag\": 2}'")
+    c.add_argument("--v3-kw", default="{}", help="v3 kernel kwargs as JSON, e.g. '{\"unit\": \"chunk\"}'")
+    c.add_argument("--node", choices=("start", "end"), default="start", help="v3: starting / ending node layout")
     c.add_argument("--postsched-trace", action="store_true", help="also --dump-postsched-trace (ps_trace.*.json)")
     c.add_argument("--out", required=True)
     z = sub.add_parser("analyze")

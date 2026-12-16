@@ -191,15 +191,48 @@ class Tile:
     def view(self):
         return View(self, _norm_idx((), self.shape))
 
+    def expand_dim(self, dim):
+        return self.view().expand_dim(dim)
+
+    def broadcast(self, dim, size):
+        return self.view().broadcast(dim, size)
+
+    def permute(self, dims):
+        return self.view().permute(dims)
+
 
 class View:
-    def __init__(self, tile, idx):
+    def __init__(self, tile, idx, post=()):
         self.tile, self.idx = tile, idx
         self.dtype = tile.dtype
+        self.post = tuple(post)      # expand_dim / broadcast / permute (shape only: the element set is unchanged)
 
     @property
     def shape(self):
-        return self.tile.state[self.idx].shape
+        s = self.tile.state[self.idx]
+        for t in self.post:
+            if t[0] == "expand":
+                s = np.expand_dims(s, t[1])
+            elif t[0] == "bcast":
+                assert t[1] > 0 and s.shape[t[1]] == 1, ("broadcast of a non-1 or partition dim", t, s.shape)
+                s = np.broadcast_to(s, s.shape[:t[1]] + (t[2],) + s.shape[t[1] + 1:])
+            else:
+                assert t[1][0] == 0, ("permute moves the partition dim", t)
+                s = np.transpose(s, t[1])
+        return s.shape
+
+    def _with(self, t):
+        return View(self.tile, self.idx, self.post + (t,))
+
+    def expand_dim(self, dim):
+        assert dim > 0
+        return self._with(("expand", dim))
+
+    def broadcast(self, dim, size):
+        return self._with(("bcast", dim, size))
+
+    def permute(self, dims):
+        return self._with(("perm", tuple(dims)))
 
     def partitions(self):
         i0 = self.idx[0]
@@ -216,7 +249,21 @@ class View:
         return self.tile.state[self.idx]
 
     def __getitem__(self, idx):
-        raise TypeError("nki_strict: views of views are not supported")
+        """A basic slice of a basic view (no expand / broadcast / permute): composed into one tile index."""
+        if self.post:
+            raise TypeError("nki_strict: slicing a transformed view is not supported")
+        kept = [d for d, i in enumerate(self.idx) if isinstance(i, slice)]
+        new = _norm_idx(idx, self.shape)
+        out = list(self.idx)
+        for d, j in zip(kept, new):
+            base = range(*self.idx[d].indices(self.tile.shape[d]))
+            if isinstance(j, int):
+                out[d] = base[j]
+            else:
+                sub = base[j]
+                assert sub.step == 1 or len(sub) <= 1, "nki_strict: strided view slices are not supported"
+                out[d] = slice(sub.start, sub.start + len(sub)) if len(sub) else slice(0, 0)
+        return View(self.tile, tuple(out))
 
 
 def _v(x):

@@ -22,7 +22,8 @@ H, D = 4, 32
 def test_plan_fits(J, unit):
     p = K.plan(4, J, unit=unit)
     assert p["psum_banks"] <= 8 and p["pairs_per_prog"] == 1
-    assert sum(n for _, n in p["ktiles"]) == J and sum(n for _, n in p["units"]) == J
+    assert sum(t[1] for t in p["ktiles"]) == J and sum(n for _, n in p["units"]) == J
+    assert p["vk"] == (J % 128 != 0) and [t[2] - t[1] for t in p["ktiles"]][-1] == int(p["vk"])
     banks = [b for sb in p["banks"]["S"] for b in sb]
     assert len(set(banks)) == len(banks) and p["banks"]["PV"] not in banks
     _, tot = K.sbuf_bytes(J, 8, unit=unit)
@@ -95,10 +96,13 @@ def test_strict_trace_clean(J, I, transposed, unit):
     assert tr.ops["activation"] >= 2 * I * 2 * nkt
 
 
-@pytest.mark.parametrize("kw", [dict(pv_bufs=1, tp_bufs=2), dict(s_bufs=2, pv_bufs=1), dict(tp_evict="alt"),
-                                dict(t_bufs=1, tp_evict="act")], ids=str)
-def test_strict_trace_knobs(kw):
-    tr = _trace(416, 2, False, **kw)
+@pytest.mark.parametrize("J,kw", [(416, dict(pv_bufs=1, tp_bufs=2)), (416, dict(s_bufs=2, pv_bufs=1)),
+                                  (416, dict(tp_evict="alt")), (416, dict(t_bufs=1, tp_evict="act")),
+                                  (512, {}), (384, dict(unit="chunk", pv_bufs=3)), (960, dict(bias_add="pair")),
+                                  (960, dict(bias_add="pair", unit="chunk", s_bufs=2)),
+                                  (416, dict(sq_engine="dve")), (416, dict(sq_engine="gps"))], ids=str)
+def test_strict_trace_knobs(J, kw):
+    tr = _trace(J, 2, False, **kw)
     assert tr.report() == [], S.format_trace(tr)
 
 

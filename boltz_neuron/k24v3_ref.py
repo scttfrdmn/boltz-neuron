@@ -37,7 +37,8 @@ cte_like()  the current attention_cte fork's numerics, as the baseline. bias' = 
 
 Module wrappers for tests: module_inputs() does _forward_fn's LayerNorm / projections in bf16, exact_module() is the
 whole stock module in fp64, and module_out() applies linear_o. k62_torch_helpers() loads K-62's shift_bound /
-shift_gap without nki.
+shift_gap without nki. fused_weight / fuse / unfuse: the kernel's fused q / k / v / g column order;
+Emulated: the kernel's I/O contract on CPU (k24_tri_attn graph tests).
 """
 import ast
 import math
@@ -126,7 +127,8 @@ def v3(q, k, v, g, tri, tok, rows, H, bound_on=True, bound_via="pe", denom="ones
     shift="row" (the k24v3_kernel form): the resident bias is not shifted (biasT = bias / scale) and the whole shift,
     (max_{real k} bias + offset) / scale + b / scale, enters PSUM as one bf16 value per (i, h, q) through the 33rd
     contraction row ([K | 1] . [Q | bf16(-shift)]); needs bound_on and bound_via="pe".
-    g_pre=True: g is linear_g's output (pre-sigmoid) and the gate is bf16(sigmoid(fp32(g))), as the kernel computes it."""
+    g_pre=True: g is linear_g's output (pre-sigmoid) and the gate is bf16(sigmoid(fp32(g))), as the kernel computes
+    it."""
     assert bound_via in ("pe", "dve") and denom in ("ones", "matmul") and gate in ("fused", "torch")
     assert shift in ("bias", "row") and (shift == "bias" or (bound_on and bound_via == "pe")), (shift, bound_via)
     if g_pre:
@@ -184,6 +186,61 @@ def v3(q, k, v, g, tri, tok, rows, H, bound_on=True, bound_via="pe", denom="ones
     real_k = tok.view(1, 1, -1, 1)
     amax = arg.masked_fill(~real_k, -math.inf).amax(2) if bool(tok.any()) else arg.amax(2)   # [I, H, q]
     return out, {"l": den, "arg_max": amax, "core": o, "bias_T": biasT, "b": b}
+
+
+# ---------------------------------------------------------------- the kernel's layouts
+
+
+def fused_weight(w_q, w_k, w_v, w_g, H=4):
+    """[4 H D, C] weight of the fused projection in the kernel's column order (pair, part, head, d)."""
+    HD, C = w_q.shape
+    D = HD // H
+    blocks = []
+    for p in range(H // 2):
+        for w in (w_q, w_k, w_v, w_g):
+            blocks.append(w.view(H, D, C)[2 * p:2 * p + 2].reshape(2 * D, C))
+    return torch.cat(blocks, 0)
+
+
+def unfuse(qkvg, H=4):
+    """Inverse of the fused column order: qkvg [..., 4 H D] -> q, k, v, g [..., H D] (standard (h, d) order)."""
+    *lead, F = qkvg.shape
+    D = F // (4 * H)
+    t = qkvg.reshape(*lead, H // 2, 4, 2, D)                  # pair, part, head-in-pair, d
+    return tuple(t[..., i, :, :].reshape(*lead, H * D) for i in range(4))
+
+
+def fuse(q, k, v, g, H=4):
+    """q, k, v, g [..., H D] -> qkvg [..., 4 H D] in the kernel's column order."""
+    *lead, HD = q.shape
+    D = HD // H
+    parts = [t.reshape(*lead, H // 2, 2, D) for t in (q, k, v, g)]
+    return torch.stack(parts, -3).reshape(*lead, 4 * HD)
+
+
+class Emulated:
+    """k24_tri_attn._kernel_v3() stand-in for CPU tests: kern[LNC](qkvg, tri, tok, rows, **kw) -> v3(shift="row",
+    g_pre=True) in the kernel's HBM layouts (transposed=True: qkvg [J, I, F], tri [k, q, H], out [J, I, H D])."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __getitem__(self, grid):
+        return self
+
+    def __call__(self, qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.0, **kw):
+        if transposed:
+            qkvg, tri = qkvg.transpose(0, 1), tri.transpose(0, 1)
+        I, J, F = qkvg.shape
+        H = tri.shape[2]
+        D = F // (4 * H)
+        assert qkvg.dtype == BF16 and tri.dtype == BF16 and tuple(tri.shape) == (J, J, H), (qkvg.dtype, tri.shape)
+        assert tok.dtype == F32 and tuple(tok.shape) == (1, J) and rows.dtype == F32 and tuple(rows.shape) == (1, I)
+        assert abs(scale - 1.0 / math.sqrt(D)) < 1e-12, scale
+        self.calls.append({"rows": I, "J": J, "transposed": transposed, **kw})
+        q, k, v, g = unfuse(qkvg, H)
+        out = v3(q, k, v, g, tri, tok.view(-1) > 0, rows.view(-1) > 0, H, shift="row", g_pre=True, offset=offset)
+        return out.transpose(0, 1).contiguous() if transposed else out
 
 
 # ---------------------------------------------------------------- cte-like baseline
