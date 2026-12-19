@@ -81,6 +81,11 @@ if V2_BIAS not in ("scaled", "exact"):
 V3_BIAS_ADD = os.environ.get("BOLTZ_NEURON_K24_V3_BIAS_ADD", "head").strip().lower() or "head"
 if V3_BIAS_ADD not in ("head", "pair"):
     raise ValueError(f"BOLTZ_NEURON_K24_V3_BIAS_ADD={V3_BIAS_ADD!r}: valid 'head' (default) or 'pair'")
+# V3_GATE: engine of v3's per-row gate sigmoid (k24v3_attention gate_engine): exp (default; ACT exp + one DVE op),
+# act (ACT sigmoid, a table switch per row) or gps (GpSimd, the window-12 kernel: on the critical path at 960).
+V3_GATE = os.environ.get("BOLTZ_NEURON_K24_V3_GATE", "exp").strip().lower() or "exp"
+if V3_GATE not in ("exp", "act", "gps"):
+    raise ValueError(f"BOLTZ_NEURON_K24_V3_GATE={V3_GATE!r}: valid 'exp' (default), 'act' or 'gps'")
 V3_MAX_N = 1024           # k24v3_kernel.plan's limit
 V3_ROW_MAX_N = 960        # SBUF: the one-row score unit fits up to 960 tokens (183 KiB / partition); 512-query chunks
                           # above
@@ -448,7 +453,7 @@ def _forward_fn_k24v3(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
     kern = _kernel_v3()[LNC]
     dge = _kernel_opts(J)["k24_dge"]
     outs = [kern(qkvg[c], tri, tok, rows[c], scale=1.0 / math.sqrt(D), transposed=not starting, unit=_v3_unit(J),
-                 bias_add=V3_BIAS_ADD, dge=dge) for c in range(nc)]
+                 bias_add=V3_BIAS_ADD, dge=dge, gate_engine=V3_GATE) for c in range(nc)]
     o = torch.cat(outs, 0 if starting else 1) if nc > 1 else outs[0]                     # [A, Bn, H D]
     return torch.nn.functional.linear(o.to(w_o.dtype), w_o)[None]
 
