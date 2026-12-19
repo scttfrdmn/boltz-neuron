@@ -59,6 +59,8 @@ DA = 33                  # D + 1 contraction rows per slot
 L_FLOOR = 2.0 ** -115    # denominator floor (as k24v2_kernel / k24v3_ref)
 INF = 1e9                # key-mask magnitude (as Boltz)
 SQRT_MIN = 2.0 ** -110   # added to |q|^2 max|k|^2 before the sqrt (its accurate input range starts at 2^-116)
+GATE_MIN = -28.0         # gate_engine="exp_act": g clamped here first, so exp(-g) + 1 < 2^42 (ACT reciprocal's accurate
+                         # input range); sigmoid(-28) = 6.9e-13
 NBLK = 8                 # 64-column blocks per natural row: q_h0 q_h1 k_h0 k_h1 v_h0 v_h1 g_h0 g_h1
 PART = {"q": 0, "k": 2, "v": 4, "g": 6}
 
@@ -125,9 +127,11 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
     DVE adds), "pair" = both heads in one tile and one DVE add (half the DVE instructions; with one score buffer the PE
     and DVE then alternate per key tile). sq_engine: engine of the per-row |q|^2 / |k|^2 squares (act | dve | gps).
     gate_engine: the per-row gate sigmoid. exp (default) = 1 / (1 + exp(-g)): exp on ACT, which already holds the exp
-    table for P^T, then a DVE add and reciprocal, fp32 until the bf16 result; act = ACT sigmoid (a second activation
-    table, so a table switch per row); gps = GpSimd sigmoid (window 12, N=960: ~23 us per row, GpSimd alone on the
-    core for 19 of the 80 ms per call; tutorial #79)."""
+    table for P^T, then a DVE add and reciprocal, fp32 until the bf16 result; exp_act = ACT only for the
+    transcendentals: DVE clamps g at GATE_MIN, ACT exp(-g), ACT reciprocal(e + 1) (the + 1 as the activation bias; no
+    DVE reciprocal, which the compiler's model puts at 3.3 us per row at 960 on the DVE critical path); act = ACT
+    sigmoid (a second activation table, so a table switch per row); gps = GpSimd sigmoid (window 12, N=960: ~23 us per
+    row, GpSimd alone on the core for 19 of the 80 ms per call; tutorial #79)."""
     if transposed:
         J, I, F = qkvg.shape
     else:
@@ -138,7 +142,7 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
     assert tuple(tri.shape) == (J, J, H) and tuple(tok.shape) == (1, J) and tuple(rows.shape) == (1, I)
     assert tp_evict in ("dve", "act", "alt") and bias_add in ("head", "pair") and sq_engine in ("act", "dve", "gps"), (
         tp_evict, bias_add, sq_engine)
-    assert gate_engine in ("exp", "act", "gps"), gate_engine
+    assert gate_engine in ("exp", "exp_act", "act", "gps"), gate_engine
     if nl.program_ndim() != 0:
         nprog, pid = nl.num_programs(axes=0), nl.program_id(axis=0)
     else:
@@ -191,6 +195,7 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
     mkp = nl.ndarray((PMAX, 2), dtype=nl.float32, buffer=nl.sbuf)
     mk1 = nl.ndarray((1, 2), dtype=nl.float32, buffer=nl.sbuf)
     ones1 = nl.ndarray((1, PMAX), dtype=nl.float32, buffer=nl.sbuf)
+    onec = nl.ndarray((PMAX, 1), dtype=nl.float32, buffer=nl.sbuf)       # the activation bias of exp_act's 1 / (e + 1)
     tok1 = nl.ndarray((1, J), dtype=nl.float32, buffer=nl.sbuf)
     rows1 = nl.ndarray((1, I), dtype=nl.float32, buffer=nl.sbuf)
     if W == J:          # prologue-only temporaries alias the T buffers (the main loop has not started)
@@ -210,6 +215,7 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
 
     # ---------------------------------------------------------------- constants (once per call)
     nisa.memset(dst=ones1, value=1.0)
+    nisa.memset(dst=onec, value=1.0)
     nisa.memset(dst=tr, value=0.0)
     nisa.memset(dst=tokc, value=0.0)
     nisa.memset(dst=mbn, value=0.0)
@@ -300,6 +306,11 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
                 nisa.activation(dst=g, op=nl.sigmoid, data=g, engine=gps)
             elif gate_engine == "act":
                 nisa.activation(dst=g, op=nl.sigmoid, data=g)
+            elif gate_engine == "exp_act":  # fp32 in the squares' scratch, as exp
+                e = sq[:, :, 0:2, :]
+                nisa.tensor_scalar(dst=e, data=g, op0=nl.maximum, operand0=GATE_MIN, engine=dve)
+                nisa.activation(dst=e, op=nl.exp, data=e, scale=-1.0)
+                nisa.activation(dst=g, op=nl.reciprocal, data=e, bias=onec)
             else:           # fp32 in the squares' scratch (free until the squares below); exp(-g) = inf -> 1 / inf = 0
                 e = sq[:, :, 0:2, :]
                 nisa.activation(dst=e, op=nl.exp, data=g, scale=-1.0)

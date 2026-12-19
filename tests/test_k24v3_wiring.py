@@ -66,6 +66,7 @@ def test_impl_v3_dispatch(tri):
         tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_BIAS_ADD="both")
     assert K.V3_GATE == "exp"                          # default: ACT exp + one DVE op, not the GpSimd sigmoid
     assert tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_GATE=" GPS ").V3_GATE == "gps"
+    assert tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_GATE="Exp_Act").V3_GATE == "exp_act"
     with pytest.raises(ValueError, match="BOLTZ_NEURON_K24_V3_GATE"):
         tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_GATE="dve")
 

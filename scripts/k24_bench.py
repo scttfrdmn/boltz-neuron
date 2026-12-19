@@ -82,9 +82,11 @@ KNOBS = (
     Knob(P + "V3_BIAS_ADD", "head", ("head", "pair"), ("pair",), requires=((P + "IMPL", "v3"),),
          note="v3: head = one score tile and DVE bias add per head; pair = both heads per add (half the DVE "
               "bias-add instructions, PE and DVE alternate; perf model +26% per call at 960); only with IMPL=v3"),
-    Knob(P + "V3_GATE", "exp", ("exp", "act", "gps"), ("gps", "act"), requires=((P + "IMPL", "v3"),),
-         note="v3: engine of the per-row gate sigmoid: exp = ACT exp, DVE 1 / (1 + e); act = ACT sigmoid (table switch "
-              "per row); gps = GpSimd (window 12: GpSimd alone 19 of 80 ms per call at 960); only with IMPL=v3"),
+    Knob(P + "V3_GATE", "exp", ("exp", "exp_act", "act", "gps"), ("gps", "exp_act", "act"),
+         requires=((P + "IMPL", "v3"),),
+         note="v3: engine of the per-row gate sigmoid: exp = ACT exp, DVE 1 / (1 + e); exp_act = DVE clamp, ACT exp, "
+              "ACT 1 / (e + 1) (no DVE reciprocal); act = ACT sigmoid (table switch per row); gps = GpSimd (window 12: "
+              "GpSimd alone 19 of 80 ms per call at 960); only with IMPL=v3"),
     Knob(P + "V3_UNIT", "auto", ("auto", "row", "chunk"), ("chunk",), requires=((P + "IMPL", "v3"),),
          note="v3 score unit: row = all J queries per instruction (auto up to 960), chunk = 512 queries (frees 1-3 "
               "PSUM banks and 13-24 KiB SBUF at 960 for the buffer knobs); only with IMPL=v3"),
