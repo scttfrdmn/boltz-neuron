@@ -25,6 +25,8 @@ v3()        v3's op order and rounding, per (i, h), with keys k on partitions an
      denom="ones": l is the ones column of V' = [V | 1]. denom="matmul": l from a separate ones-vector matmul.
      Both sum the bf16 P in fp32, so they agree to fp32 summation order.
   7. r = 1 / max(l, l_floor); o = fp32(O * r)                   DVE (l_floor=None: no guard, l = 0 gives NaN)
+     o_bf16=True (k24v3_kernel pv="vstat"): O and l are rounded to bf16 first (O'^T leaves PSUM as bf16 and is
+     PE-transposed back), also for padded rows: o = bf16(sum_j v) * (1 / bf16(J))
   8. out = bf16(o * g)                                          DVE, one rounding (gate="fused"); gate="torch" is
                                                                 bf16(bf16(o) * g), as the current torch glue
      padded rows: out = bf16(mean_j v * g)                      (gate="torch": bf16(bf16(mean) * g))
@@ -121,14 +123,15 @@ def v3_shift(q, k, tri, tok, H, bound_on=True, offset=0.0):
 
 
 def v3(q, k, v, g, tri, tok, rows, H, bound_on=True, bound_via="pe", denom="ones", offset=0.0, l_floor=L_FLOOR,
-       gate="fused", detail=False, shift="bias", g_pre=False):
+       gate="fused", detail=False, shift="bias", g_pre=False, o_bf16=False):
     """v3 numerics -> out [I, J, H*D] bf16 (see the module docstring). detail=True also returns a dict with l,
     the per-row largest exp argument and the raw (pre-padded-row) core output.
     shift="row" (the k24v3_kernel form): the resident bias is not shifted (biasT = bias / scale) and the whole shift,
     (max_{real k} bias + offset) / scale + b / scale, enters PSUM as one bf16 value per (i, h, q) through the 33rd
     contraction row ([K | 1] . [Q | bf16(-shift)]); needs bound_on and bound_via="pe".
     g_pre=True: g is linear_g's output (pre-sigmoid) and the gate is bf16(sigmoid(fp32(g))), as the kernel computes
-    it."""
+    it. o_bf16=True: O and l are rounded to bf16 before 1 / l, as the kernel's pv="vstat" does (padded rows too: a
+    padded row is the PV of P = 1 over all J keys there)."""
     assert bound_via in ("pe", "dve") and denom in ("ones", "matmul") and gate in ("fused", "torch")
     assert shift in ("bias", "row") and (shift == "bias" or (bound_on and bound_via == "pe")), (shift, bound_via)
     if g_pre:
@@ -172,10 +175,15 @@ def v3(q, k, v, g, tri, tok, rows, H, bound_on=True, bound_via="pe", denom="ones
             num = num + torch.einsum("ihkq,ihkd->ihqd", pt, vf[:, :, k0:k0 + KT, :])
             den = den + torch.einsum("ihkq,k->ihq", pt, torch.ones(pt.shape[2]))
     # 7. normalisation (DVE): r = 1 / max(l, floor)
-    r = 1.0 / (den.clamp(min=l_floor) if l_floor is not None else den)
-    o = num * r[..., None]                                                   # fp32 [I, H, q, D]
+    nm, dn = (num.to(BF16).float(), den.to(BF16).float()) if o_bf16 else (num, den)
+    r = 1.0 / (dn.clamp(min=l_floor) if l_floor is not None else dn)
+    o = nm * r[..., None]                                                    # fp32 [I, H, q, D]
     # 8. padded rows, gate
-    o_rows = torch.where(rows.view(-1, 1, 1, 1), o, _vmean(vh).expand_as(o))
+    if o_bf16:          # the kernel's padded row: [O | l] = sum over all J keys of [V | 1], rounded to bf16
+        vm = vf.sum(dim=2, keepdim=True).to(BF16).float() * (1.0 / torch.tensor(float(J)).to(BF16).float())
+    else:
+        vm = _vmean(vh)
+    o_rows = torch.where(rows.view(-1, 1, 1, 1), o, vm.expand_as(o))
     gb = g.to(BF16)
     if gate == "fused":
         out = (merge_heads(o_rows) * gb.float()).to(BF16)
@@ -220,7 +228,8 @@ def fuse(q, k, v, g, H=4):
 
 class Emulated:
     """k24_tri_attn._kernel_v3() stand-in for CPU tests: kern[LNC](qkvg, tri, tok, rows, **kw) -> v3(shift="row",
-    g_pre=True) in the kernel's HBM layouts (transposed=True: qkvg [J, I, F], tri [k, q, H], out [J, I, H D])."""
+    g_pre=True) in the kernel's HBM layouts (transposed=True: qkvg [J, I, F], tri [k, q, H], out [J, I, H D]);
+    pv="vstat" -> o_bf16=True."""
 
     def __init__(self):
         self.calls = []
@@ -228,7 +237,7 @@ class Emulated:
     def __getitem__(self, grid):
         return self
 
-    def __call__(self, qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.0, **kw):
+    def __call__(self, qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.0, pv="pt", **kw):
         if transposed:
             qkvg, tri = qkvg.transpose(0, 1), tri.transpose(0, 1)
         I, J, F = qkvg.shape
@@ -237,9 +246,11 @@ class Emulated:
         assert qkvg.dtype == BF16 and tri.dtype == BF16 and tuple(tri.shape) == (J, J, H), (qkvg.dtype, tri.shape)
         assert tok.dtype == F32 and tuple(tok.shape) == (1, J) and rows.dtype == F32 and tuple(rows.shape) == (1, I)
         assert abs(scale - 1.0 / math.sqrt(D)) < 1e-12, scale
-        self.calls.append({"rows": I, "J": J, "transposed": transposed, **kw})
+        assert pv in ("pt", "vstat"), pv
+        self.calls.append({"rows": I, "J": J, "transposed": transposed, "pv": pv, **kw})
         q, k, v, g = unfuse(qkvg, H)
-        out = v3(q, k, v, g, tri, tok.view(-1) > 0, rows.view(-1) > 0, H, shift="row", g_pre=True, offset=offset)
+        out = v3(q, k, v, g, tri, tok.view(-1) > 0, rows.view(-1) > 0, H, shift="row", g_pre=True, offset=offset,
+                 o_bf16=pv == "vstat")
         return out.transpose(0, 1).contiguous() if transposed else out
 
 

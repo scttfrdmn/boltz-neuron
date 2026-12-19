@@ -18,7 +18,7 @@ V2_ENV = ("BOLTZ_NEURON_K24_IMPL", "BOLTZ_NEURON_K24_V2_BIAS_DVE", "BOLTZ_NEURON
           "BOLTZ_NEURON_K24_V2_ROWTILE", "BOLTZ_NEURON_K24_V2_BIAS", "BOLTZ_NEURON_K24_V3_BIAS_ADD",
           "BOLTZ_NEURON_K24_V3_GATE", *("BOLTZ_NEURON_K24_V3_" + k for k in ("UNIT", "S_BUFS", "PV_BUFS", "TP_BUFS",
                                                                               "T_BUFS", "TP_EVICT", "SQ_ENGINE",
-                                                                              "I_CHUNK")))
+                                                                              "I_CHUNK", "PV")))
 
 
 @pytest.fixture

@@ -13,6 +13,8 @@ gate is accuracy only, GATE_EXACT_DEVICE: the engines' exp and bf16 rounding are
 Per call (one node, a subset of pair rows i incl. padded rows): rel_l2 of the kernel against the emulator (gate 1e-3)
 and against exact(), the emulator's own rel_l2 against exact() (the kernel's must be no worse), the fraction of
 output elements that differ from the emulator, the strict findings (errors and W1 warnings) and instruction counts.
+pv="vstat" rounds O and l to bf16 before 1 / l, so its emulator is v3(o_bf16=True); emu_pt_rel_exact is then the
+default emulator's rel_l2 against exact(), and the kernel's may be at most GATE_O_BF16 times it.
 """
 import argparse
 import glob
@@ -39,6 +41,7 @@ GATE_EXACT = 1.05          # kernel-vs-exact may exceed the emulator's by at mos
 # accuracy only: finite, and rel_l2 vs fp64 exact() at most 2x the emulator's own (v3's emulator is ~0.0018 at 960 on
 # real inputs, cte's ~0.0045, so a pass is at least as accurate as the current kernel). rel_emu is still reported.
 GATE_EXACT_DEVICE = 2.0
+GATE_O_BF16 = 2.0          # pv="vstat" (O, l rounded to bf16): rel_l2 vs exact() <= 2x the default emulator's
 os.environ.setdefault("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
 os.environ.setdefault("NEURON_LOGICAL_NC_CONFIG", "2")
 
@@ -96,8 +99,8 @@ def on_device(args, starting, **kkw):
     return o.contiguous(), dt, None
 
 
-def compare(o, q, k, v, g_pre, tri, tok, rr, offset=0.0, device="sim"):
-    emu = R.v3(q, k, v, g_pre, tri, tok, rr, H, shift="row", g_pre=True, offset=offset)
+def compare(o, q, k, v, g_pre, tri, tok, rr, offset=0.0, device="sim", o_bf16=False):
+    emu = R.v3(q, k, v, g_pre, tri, tok, rr, H, shift="row", g_pre=True, offset=offset, o_bf16=o_bf16)
     ex = R.exact(q, k, v, g_pre, tri, tok, rr, H, g_pre=True)
     fin = bool(torch.isfinite(o.float()).all())
     r = {"finite": fin, "rel_emu": R.rel_l2(o, emu) if fin else float("nan"),
@@ -108,6 +111,11 @@ def compare(o, q, k, v, g_pre, tri, tok, rr, offset=0.0, device="sim"):
         r["ok"] = bool(fin and r["rel_emu"] <= GATE_EMU and r["rel_exact"] <= GATE_EXACT * r["emu_rel_exact"] + 1e-7)
     else:
         r["ok"] = bool(fin and r["rel_exact"] <= GATE_EXACT_DEVICE * r["emu_rel_exact"] + 1e-7)
+    if o_bf16:
+        r["o_bf16"] = True
+        r["emu_pt_rel_exact"] = R.rel_l2(R.v3(q, k, v, g_pre, tri, tok, rr, H, shift="row", g_pre=True, offset=offset),
+                                         ex)
+        r["ok"] = r["ok"] and bool(r["rel_exact"] <= GATE_O_BF16 * r["emu_pt_rel_exact"] + 1e-7)
     return r
 
 
@@ -118,7 +126,8 @@ def run(x, mask, W, starting, rows, strict=True, device="sim", **kkw):
         o, dt, st = simulate(args, starting, strict=strict, **kkw)
     else:
         o, dt, st = on_device(args, starting, **kkw)
-    r = compare(o, q, k, v, g_pre, tri, tok, rr, offset=kkw.get("offset", 0.0), device=device)
+    r = compare(o, q, k, v, g_pre, tri, tok, rr, offset=kkw.get("offset", 0.0), device=device,
+                o_bf16=kkw.get("pv", "pt") == "vstat")
     r["sim_s" if device == "sim" else "device_s"] = round(dt, 3)
     r["I"] = int(q.shape[0])
     r["device"] = device
