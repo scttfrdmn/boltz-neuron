@@ -15,7 +15,7 @@ from boltz_neuron import nki_strict as S  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 H, D = 4, 32
-ENV = ("BOLTZ_NEURON_K24_IMPL", "BOLTZ_NEURON_K24_V3_BIAS_ADD", "BOLTZ_NEURON_K62_MAX_N", "BOLTZ_NEURON_K24_I_CHUNK",
+ENV = ("BOLTZ_NEURON_K24_IMPL", "BOLTZ_NEURON_K24_V3_BIAS_ADD", "BOLTZ_NEURON_K24_V3_GATE", "BOLTZ_NEURON_K62_MAX_N", "BOLTZ_NEURON_K24_I_CHUNK",
        "NEURON_LOGICAL_NC_CONFIG", "BOLTZ_NEURON_K24_LAYOUT")
 
 
@@ -62,6 +62,10 @@ def test_impl_v3_dispatch(tri):
     assert K.V3_BIAS_ADD == "pair" and K._graph_fn(True, 416, H, D) is K._forward_fn_k24v3
     with pytest.raises(ValueError, match="BOLTZ_NEURON_K24_V3_BIAS_ADD"):
         tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_BIAS_ADD="both")
+    assert K.V3_GATE == "exp"                          # default: ACT exp + one DVE op, not the GpSimd sigmoid
+    assert tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_GATE=" GPS ").V3_GATE == "gps"
+    with pytest.raises(ValueError, match="BOLTZ_NEURON_K24_V3_GATE"):
+        tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_GATE="dve")
 
 
 def test_unsupported_shapes_fall_back(tri, capsys):
@@ -136,7 +140,8 @@ def test_module_graph_with_emulated_kernel(tri):
                 ic = int(chunk) if n % int(chunk) == 0 else (32 if n % 32 == 0 else n)
                 assert [c["rows"] for c in emu.calls] == [ic] * (n // ic)
                 assert all(c["J"] == n and c["transposed"] is (node == "end") and c["bias_add"] == ba
-                           and c["unit"] == "row" and c["dge"] == "none" for c in emu.calls), emu.calls
+                           and c["unit"] == "row" and c["dge"] == "none" and c["gate_engine"] == "exp"
+                           for c in emu.calls), emu.calls
                 res = B.k24_call(K._res_wrap(K._forward_fn_k24v3), mod, z, mask)
                 assert (res - z - o).abs().max() < 1e-5
 

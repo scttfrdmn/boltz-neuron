@@ -115,14 +115,19 @@ def sbuf_bytes(J, I, unit="row", t_bufs=2, x_bufs=3, pv_bufs=2):
 
 @nki.jit
 def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.0, unit="row", s_bufs=1, pv_bufs=2,
-                    tp_bufs=1, t_bufs=2, tp_evict="dve", bias_add="head", sq_engine="act", dge="none"):
+                    tp_bufs=1, t_bufs=2, tp_evict="dve", bias_add="head", sq_engine="act", dge="none",
+                    gate_engine="exp"):
     """softmax(scale q k^T + bias) v * sigmoid(g) per pair row and head; see the module docstring.
     unit: "row" = one score / exp instruction per (key tile, head) over all J queries (P^T double-buffered per row),
     "chunk" = per 512 queries. s_bufs / pv_bufs / tp_bufs: PSUM buffers (score tiles per head, PV groups, transpose
     pairs). tp_evict: engine of the Q / K transpose evictions (dve | act | alt). offset: constant shift folded into c.
     bias_add: "head" = one score tile and one DVE bias add per head (the PE computes the other head's scores while
     DVE adds), "pair" = both heads in one tile and one DVE add (half the DVE instructions; with one score buffer the PE
-    and DVE then alternate per key tile). sq_engine: engine of the per-row |q|^2 / |k|^2 squares (act | dve | gps)."""
+    and DVE then alternate per key tile). sq_engine: engine of the per-row |q|^2 / |k|^2 squares (act | dve | gps).
+    gate_engine: the per-row gate sigmoid. exp (default) = 1 / (1 + exp(-g)): exp on ACT, which already holds the exp
+    table for P^T, then a DVE add and reciprocal, fp32 until the bf16 result; act = ACT sigmoid (a second activation
+    table, so a table switch per row); gps = GpSimd sigmoid (window 12, N=960: ~23 us per row, GpSimd alone on the
+    core for 19 of the 80 ms per call; tutorial #79)."""
     if transposed:
         J, I, F = qkvg.shape
     else:
@@ -133,6 +138,7 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
     assert tuple(tri.shape) == (J, J, H) and tuple(tok.shape) == (1, J) and tuple(rows.shape) == (1, I)
     assert tp_evict in ("dve", "act", "alt") and bias_add in ("head", "pair") and sq_engine in ("act", "dve", "gps"), (
         tp_evict, bias_add, sq_engine)
+    assert gate_engine in ("exp", "act", "gps"), gate_engine
     if nl.program_ndim() != 0:
         nprog, pid = nl.num_programs(axes=0), nl.program_id(axis=0)
     else:
@@ -290,7 +296,15 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
                 src = qkvg[j0:j0 + jn, r, cb:cb + 8 * D] if transposed else qkvg[r, j0:j0 + jn, cb:cb + 8 * D]
                 nisa.dma_copy(dst=x[0:jn, jb, 0:NBLK, 0:D], src=src, **dkw)
             g = x[:, :, PART["g"]:PART["g"] + 2, 0:D]
-            nisa.activation(dst=g, op=nl.sigmoid, data=g, engine=gps)
+            if gate_engine == "gps":
+                nisa.activation(dst=g, op=nl.sigmoid, data=g, engine=gps)
+            elif gate_engine == "act":
+                nisa.activation(dst=g, op=nl.sigmoid, data=g)
+            else:           # fp32 in the squares' scratch (free until the squares below); exp(-g) = inf -> 1 / inf = 0
+                e = sq[:, :, 0:2, :]
+                nisa.activation(dst=e, op=nl.exp, data=g, scale=-1.0)
+                nisa.tensor_scalar(dst=e, data=e, op0=nl.add, operand0=1.0, engine=dve)
+                nisa.reciprocal(dst=g, data=e)
             qk = x[:, :, 0:4, 0:D]
             if sq_engine == "act":
                 nisa.activation(dst=sq, op=nl.square, data=qk)

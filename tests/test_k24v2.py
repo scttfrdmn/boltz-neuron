@@ -15,7 +15,8 @@ from boltz_neuron import k24v2 as V  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 H, D = 4, 32
 V2_ENV = ("BOLTZ_NEURON_K24_IMPL", "BOLTZ_NEURON_K24_V2_BIAS_DVE", "BOLTZ_NEURON_K24_V2_NORM",
-          "BOLTZ_NEURON_K24_V2_ROWTILE", "BOLTZ_NEURON_K24_V2_BIAS", "BOLTZ_NEURON_K24_V3_BIAS_ADD")
+          "BOLTZ_NEURON_K24_V2_ROWTILE", "BOLTZ_NEURON_K24_V2_BIAS", "BOLTZ_NEURON_K24_V3_BIAS_ADD",
+          "BOLTZ_NEURON_K24_V3_GATE")
 
 
 @pytest.fixture

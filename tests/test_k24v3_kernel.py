@@ -100,7 +100,8 @@ def test_strict_trace_clean(J, I, transposed, unit):
                                   (416, dict(tp_evict="alt")), (416, dict(t_bufs=1, tp_evict="act")),
                                   (512, {}), (384, dict(unit="chunk", pv_bufs=3)), (960, dict(bias_add="pair")),
                                   (960, dict(bias_add="pair", unit="chunk", s_bufs=2)),
-                                  (416, dict(sq_engine="dve")), (416, dict(sq_engine="gps"))], ids=str)
+                                  (416, dict(sq_engine="dve")), (416, dict(sq_engine="gps")),
+                                  (960, dict(gate_engine="gps")), (416, dict(gate_engine="act"))], ids=str)
 def test_strict_trace_knobs(J, kw):
     tr = _trace(J, 2, False, **kw)
     assert tr.report() == [], S.format_trace(tr)
