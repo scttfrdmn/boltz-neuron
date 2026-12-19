@@ -83,7 +83,7 @@ KNOBS = (
          note="v3: head = one score tile and DVE bias add per head; pair = both heads per add (half the DVE "
               "bias-add instructions, PE and DVE alternate; perf model +26% per call at 960); only with IMPL=v3"),
     Knob(P + "V3_GATE", "exp", ("exp", "act", "gps"), ("gps", "act"), requires=((P + "IMPL", "v3"),),
-         note="v3: engine of the per-row gate sigmoid: exp = ACT exp + one DVE op; act = ACT sigmoid (table switch "
+         note="v3: engine of the per-row gate sigmoid: exp = ACT exp, DVE 1 / (1 + e); act = ACT sigmoid (table switch "
               "per row); gps = GpSimd (window 12: GpSimd alone 19 of 80 ms per call at 960); only with IMPL=v3"),
     Knob(P + "V2_BIAS_DVE", "0.75", ("0", "0.25", "0.3", "0.4", "0.5", "0.6", "0.7", "0.75", "0.8", "1"),
          ("0", "0.5", "1"), requires=((P + "IMPL", "v2"),),

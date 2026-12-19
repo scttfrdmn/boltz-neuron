@@ -125,7 +125,7 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
     DVE adds), "pair" = both heads in one tile and one DVE add (half the DVE instructions; with one score buffer the PE
     and DVE then alternate per key tile). sq_engine: engine of the per-row |q|^2 / |k|^2 squares (act | dve | gps).
     gate_engine: the per-row gate sigmoid. exp (default) = 1 / (1 + exp(-g)): exp on ACT, which already holds the exp
-    table for P^T, then one DVE instruction (add 1, reversed divide) in fp32; act = ACT sigmoid (a second activation
+    table for P^T, then a DVE add and reciprocal, fp32 until the bf16 result; act = ACT sigmoid (a second activation
     table, so a table switch per row); gps = GpSimd sigmoid (window 12, N=960: ~23 us per row, GpSimd alone on the
     core for 19 of the 80 ms per call; tutorial #79)."""
     if transposed:
@@ -300,10 +300,11 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
                 nisa.activation(dst=g, op=nl.sigmoid, data=g, engine=gps)
             elif gate_engine == "act":
                 nisa.activation(dst=g, op=nl.sigmoid, data=g)
-            else:                                   # exp(-g) = inf (g < -88) gives 1 / inf = 0, the sigmoid's limit
-                nisa.activation(dst=g, op=nl.exp, data=g, scale=-1.0)
-                nisa.tensor_scalar(dst=g, data=g, op0=nl.add, operand0=1.0, op1=nl.divide, operand1=1.0,
-                                   reverse1=True, engine=dve)
+            else:           # fp32 in the squares' scratch (free until the squares below); exp(-g) = inf -> 1 / inf = 0
+                e = sq[:, :, 0:2, :]
+                nisa.activation(dst=e, op=nl.exp, data=g, scale=-1.0)
+                nisa.tensor_scalar(dst=e, data=e, op0=nl.add, operand0=1.0, engine=dve)
+                nisa.reciprocal(dst=g, data=e)
             qk = x[:, :, 0:4, 0:D]
             if sq_engine == "act":
                 nisa.activation(dst=sq, op=nl.square, data=qk)

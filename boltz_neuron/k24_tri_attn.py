@@ -81,7 +81,7 @@ if V2_BIAS not in ("scaled", "exact"):
 V3_BIAS_ADD = os.environ.get("BOLTZ_NEURON_K24_V3_BIAS_ADD", "head").strip().lower() or "head"
 if V3_BIAS_ADD not in ("head", "pair"):
     raise ValueError(f"BOLTZ_NEURON_K24_V3_BIAS_ADD={V3_BIAS_ADD!r}: valid 'head' (default) or 'pair'")
-# V3_GATE: engine of v3's per-row gate sigmoid (k24v3_attention gate_engine): exp (default; ACT exp + one DVE op),
+# V3_GATE: engine of v3's per-row gate sigmoid (k24v3_attention gate_engine): exp (default; ACT exp, DVE 1 / (1 + e)),
 # act (ACT sigmoid, a table switch per row) or gps (GpSimd, the window-12 kernel: on the critical path at 960).
 V3_GATE = os.environ.get("BOLTZ_NEURON_K24_V3_GATE", "exp").strip().lower() or "exp"
 if V3_GATE not in ("exp", "act", "gps"):
