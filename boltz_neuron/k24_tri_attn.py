@@ -89,6 +89,45 @@ if V3_GATE not in ("exp", "act", "gps"):
 V3_MAX_N = 1024           # k24v3_kernel.plan's limit
 V3_ROW_MAX_N = 960        # SBUF: the one-row score unit fits up to 960 tokens (183 KiB / partition); 512-query chunks
                           # above
+V3_SBUF_MAX = 184 * 1024  # the design's usable SBUF per partition (#79)
+
+
+def _env_choice(env, default, valid):
+    v = os.environ.get(env, default).strip().lower() or default
+    if v not in valid:
+        raise ValueError(f"{env}={v!r}: valid " + ", ".join(repr(x) for x in valid) + f" (default {default!r})")
+    return v
+
+
+def _env_int(env, default, lo, hi):
+    raw = os.environ.get(env, "").strip() or str(default)
+    try:
+        v = int(raw)
+    except ValueError:
+        v = None
+    if v is None or not lo <= v <= hi:
+        raise ValueError(f"{env}={raw!r}: valid {lo}..{hi} (default {default})")
+    return v
+
+
+# v3 tiling knobs for the device sweep (tutorial #79; k24v3_attention arguments of the same names). Each call shape is
+# checked against the kernel's own plan() / sbuf_bytes() (v3_fit): a combination that does not fit falls back like an
+# unsupported shape. N = 960 in the one-row unit already uses 8 of 8 PSUM banks and 183.3 of 184 KiB SBUF, so there
+# only PV_BUFS = 1 and the engine knobs apply; the 512-query unit (UNIT=chunk) leaves 1-3 banks and 13-24 KiB.
+# UNIT: auto (row up to V3_ROW_MAX_N, chunk above) | row | chunk. S_BUFS / PV_BUFS / TP_BUFS: PSUM buffers (score
+# tiles per head, PV groups, Q / K transpose pairs). T_BUFS: fp32 score buffers in SBUF (2 is the minimum).
+# TP_EVICT: engine of the Q / K transpose evictions (dve | act | alt). SQ_ENGINE: engine of the |q|^2 / |k|^2
+# squares (act | dve | gps). I_CHUNK: pair rows per call; 0 = K24_I_CHUNK's rule, else min(I, I_CHUNK) when it divides
+# I (1024 = one call per graph: no torch.cat of the outputs, the bias loaded once), else K24_I_CHUNK's rule.
+V3_UNIT = _env_choice("BOLTZ_NEURON_K24_V3_UNIT", "auto", ("auto", "row", "chunk"))
+V3_S_BUFS = _env_int("BOLTZ_NEURON_K24_V3_S_BUFS", 1, 1, 4)
+V3_PV_BUFS = _env_int("BOLTZ_NEURON_K24_V3_PV_BUFS", 2, 1, 8)
+V3_TP_BUFS = _env_int("BOLTZ_NEURON_K24_V3_TP_BUFS", 1, 1, 4)
+V3_T_BUFS = _env_int("BOLTZ_NEURON_K24_V3_T_BUFS", 2, 2, 4)
+V3_TP_EVICT = _env_choice("BOLTZ_NEURON_K24_V3_TP_EVICT", "dve", ("dve", "act", "alt"))
+V3_SQ_ENGINE = _env_choice("BOLTZ_NEURON_K24_V3_SQ_ENGINE", "act", ("act", "dve", "gps"))
+V3_I_CHUNK = _env_int("BOLTZ_NEURON_K24_V3_I_CHUNK", 0, 0, V3_MAX_N)
+_v3_plan_mod = None
 
 _cte = None
 _v2 = None
@@ -390,9 +429,34 @@ def _forward_fn_k24v2(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
     return out
 
 
+def _v3_plan():
+    """k24v3_kernel's plan() / sbuf_bytes() without nki: the kernel file imported against nki_strict's stand-in nki
+    (pure Python; sys.modules restored), so the host rule is the kernel's own arithmetic."""
+    global _v3_plan_mod
+    if _v3_plan_mod is None:
+        from boltz_neuron import nki_strict
+        _v3_plan_mod = nki_strict.load_kernel_module(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "k24v3_kernel.py"))
+    return _v3_plan_mod
+
+
+def v3_fit(J, ic, unit, s_bufs=1, pv_bufs=2, tp_bufs=1, t_bufs=2):
+    """(one v3 call of ic pair rows at N = J fits the PSUM bank map and the SBUF budget, reason if not)."""
+    KK = _v3_plan()
+    kw = f"unit={unit} s_bufs={s_bufs} pv_bufs={pv_bufs} tp_bufs={tp_bufs} t_bufs={t_bufs}"
+    try:
+        KK.plan(ic, J, unit=unit, s_bufs=s_bufs, pv_bufs=pv_bufs, tp_bufs=tp_bufs)
+    except AssertionError as e:
+        return False, f"N={J} {kw}: k24v3_kernel.plan rejects it (PSUM banks / shape: {e})"
+    sb = KK.sbuf_bytes(J, ic, unit, t_bufs=t_bufs, pv_bufs=pv_bufs)[1]
+    if sb > V3_SBUF_MAX:
+        return False, f"N={J} rows={ic} {kw}: SBUF {sb} > {V3_SBUF_MAX} B per partition"
+    return True, ""
+
+
 def v3_supported(J, D, H, ic, lnc=None, inf=1e9):
-    """(the v3 kernel supports this call shape, reason if not). Host-side mirror of k24v3_kernel.plan / sbuf_bytes
-    (tests/test_k24v3_wiring.py checks the two agree)."""
+    """(the v3 kernel supports this call shape with the configured V3_* knobs, reason if not); the budget is
+    k24v3_kernel.plan / sbuf_bytes themselves (v3_fit)."""
     lnc = LNC if lnc is None else lnc
     if D != 32:
         return False, f"D={D} (v3: 32)"
@@ -406,11 +470,22 @@ def v3_supported(J, D, H, ic, lnc=None, inf=1e9):
         return False, f"rows per call {ic}"
     if inf != 1e9:
         return False, f"inf={inf} (the kernel folds the key mask with 1e9)"
-    return True, ""
+    return v3_fit(J, ic, _v3_unit(J), V3_S_BUFS, V3_PV_BUFS, V3_TP_BUFS, V3_T_BUFS)
 
 
 def _v3_unit(J):
+    if V3_UNIT != "auto":
+        return V3_UNIT
     return "row" if J <= V3_ROW_MAX_N else "chunk"
+
+
+def _v3_chunk(I):
+    """Rows per v3 kernel call: min(I, V3_I_CHUNK) when V3_I_CHUNK is set and that divides I, else the v2 rule."""
+    if V3_I_CHUNK:
+        ic = min(I, V3_I_CHUNK)
+        if I % ic == 0:
+            return ic
+    return _v2_chunk(I)
 
 
 def _use_v3(J, H, D, inf=1e9):
@@ -419,7 +494,7 @@ def _use_v3(J, H, D, inf=1e9):
         return False, "BOLTZ_NEURON_K24_IMPL != v3"
     if J <= K62_MAX_N:
         return False, f"N={J} <= K62_MAX_N={K62_MAX_N} (K-62 / current kernel)"
-    return v3_supported(J, D, H, _v2_chunk(J), inf=inf)
+    return v3_supported(J, D, H, _v3_chunk(J), inf=inf)
 
 
 def _forward_fn_k24v3(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, starting: bool, inf: float, H: int,
@@ -439,7 +514,7 @@ def _forward_fn_k24v3(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
     else:
         J, I = A, Bn
         tok, rows = m.amax(1), m.amax(0)
-    ic = _v2_chunk(I)
+    ic = _v3_chunk(I)
     nc = I // ic
     tok = (tok > 0).float().view(1, J)
     rows = (rows > 0).float().view(nc, 1, ic)
@@ -452,8 +527,10 @@ def _forward_fn_k24v3(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
     qkvg = qkvg.to(torch.bfloat16)
     kern = _kernel_v3()[LNC]
     dge = _kernel_opts(J)["k24_dge"]
-    outs = [kern(qkvg[c], tri, tok, rows[c], scale=1.0 / math.sqrt(D), transposed=not starting, unit=_v3_unit(J),
-                 bias_add=V3_BIAS_ADD, dge=dge, gate_engine=V3_GATE) for c in range(nc)]
+    kw = dict(unit=_v3_unit(J), s_bufs=V3_S_BUFS, pv_bufs=V3_PV_BUFS, tp_bufs=V3_TP_BUFS, t_bufs=V3_T_BUFS,
+              tp_evict=V3_TP_EVICT, bias_add=V3_BIAS_ADD, sq_engine=V3_SQ_ENGINE, dge=dge, gate_engine=V3_GATE)
+    outs = [kern(qkvg[c], tri, tok, rows[c], scale=1.0 / math.sqrt(D), transposed=not starting, **kw)
+            for c in range(nc)]
     o = torch.cat(outs, 0 if starting else 1) if nc > 1 else outs[0]                     # [A, Bn, H D]
     return torch.nn.functional.linear(o.to(w_o.dtype), w_o)[None]
 

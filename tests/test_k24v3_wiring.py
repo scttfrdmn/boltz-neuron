@@ -15,8 +15,10 @@ from boltz_neuron import nki_strict as S  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 H, D = 4, 32
-ENV = ("BOLTZ_NEURON_K24_IMPL", "BOLTZ_NEURON_K24_V3_BIAS_ADD", "BOLTZ_NEURON_K24_V3_GATE", "BOLTZ_NEURON_K62_MAX_N", "BOLTZ_NEURON_K24_I_CHUNK",
-       "NEURON_LOGICAL_NC_CONFIG", "BOLTZ_NEURON_K24_LAYOUT")
+V3_KNOBS = ("UNIT", "S_BUFS", "PV_BUFS", "TP_BUFS", "T_BUFS", "TP_EVICT", "SQ_ENGINE", "I_CHUNK")
+ENV = ("BOLTZ_NEURON_K24_IMPL", "BOLTZ_NEURON_K24_V3_BIAS_ADD", "BOLTZ_NEURON_K24_V3_GATE", "BOLTZ_NEURON_K62_MAX_N",
+       "BOLTZ_NEURON_K24_I_CHUNK", "NEURON_LOGICAL_NC_CONFIG", "BOLTZ_NEURON_K24_LAYOUT",
+       *("BOLTZ_NEURON_K24_V3_" + k for k in V3_KNOBS))
 
 
 @pytest.fixture
@@ -100,6 +102,60 @@ def test_support_rule_matches_kernel_plan(tri):
     assert KK.fused_weight is R.fused_weight and KK.unfuse is R.unfuse
 
 
+def test_v3_tiling_knobs_parse(tri):
+    K = tri(BOLTZ_NEURON_K24_IMPL="v3")
+    assert (K.V3_UNIT, K.V3_S_BUFS, K.V3_PV_BUFS, K.V3_TP_BUFS, K.V3_T_BUFS, K.V3_TP_EVICT, K.V3_SQ_ENGINE,
+            K.V3_I_CHUNK) == ("auto", 1, 2, 1, 2, "dve", "act", 0)          # the kernel's defaults
+    K = tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_UNIT=" Chunk ", BOLTZ_NEURON_K24_V3_S_BUFS=" 2",
+            BOLTZ_NEURON_K24_V3_PV_BUFS="1", BOLTZ_NEURON_K24_V3_TP_BUFS="", BOLTZ_NEURON_K24_V3_T_BUFS="3",
+            BOLTZ_NEURON_K24_V3_TP_EVICT="ALT", BOLTZ_NEURON_K24_V3_SQ_ENGINE="dve", BOLTZ_NEURON_K24_V3_I_CHUNK="1024")
+    assert (K.V3_UNIT, K.V3_S_BUFS, K.V3_PV_BUFS, K.V3_TP_BUFS, K.V3_T_BUFS, K.V3_TP_EVICT, K.V3_SQ_ENGINE,
+            K.V3_I_CHUNK) == ("chunk", 2, 1, 1, 3, "alt", "dve", 1024)
+    assert [K._v3_unit(n) for n in (544, 960, 1024)] == ["chunk"] * 3
+    for name, bad in (("UNIT", "half"), ("S_BUFS", "0"), ("S_BUFS", "two"), ("PV_BUFS", "9"), ("TP_BUFS", "5"),
+                      ("T_BUFS", "1"), ("TP_EVICT", "gps"), ("SQ_ENGINE", "pe"), ("I_CHUNK", "-1"),
+                      ("I_CHUNK", "2048")):
+        with pytest.raises(ValueError, match="BOLTZ_NEURON_K24_V3_" + name):
+            tri(BOLTZ_NEURON_K24_IMPL="v3", **{"BOLTZ_NEURON_K24_V3_" + name: bad})
+
+
+def test_v3_knobs_checked_against_the_kernel_budget(tri, capsys):
+    """v3_fit is the kernel's plan() / sbuf_bytes(); a knob combination that does not fit a shape falls back there."""
+    K = tri(BOLTZ_NEURON_K24_IMPL="v3")
+    KK = S.load_kernel_module(os.path.join(ROOT, "boltz_neuron", "k24v3_kernel.py"))
+    for J in (544, 704, 960, 1024):
+        for unit in ("row", "chunk"):
+            for ic in (64, 192, J):
+                for sb, pv, tp, tb in ((1, 2, 1, 2), (2, 2, 1, 2), (1, 1, 1, 2), (1, 4, 1, 2), (1, 2, 2, 2),
+                                       (2, 1, 1, 4), (1, 2, 1, 3)):
+                    ok = K.v3_fit(J, ic, unit, sb, pv, tp, tb)[0]
+                    try:
+                        KK.plan(ic, J, unit=unit, s_bufs=sb, pv_bufs=pv, tp_bufs=tp)
+                        fits = KK.sbuf_bytes(J, ic, unit, t_bufs=tb, pv_bufs=pv)[1] <= 184 * 1024
+                    except AssertionError:
+                        fits = False
+                    assert ok == fits, (J, unit, ic, sb, pv, tp, tb)
+    # N = 960, one-row unit: PSUM 8 / 8 banks and SBUF 183.3 / 184 KiB at the defaults
+    assert K.v3_fit(960, 64, "row") == (True, "")
+    assert not K.v3_fit(960, 64, "row", s_bufs=2)[0] and not K.v3_fit(960, 64, "row", tp_bufs=2)[0]
+    assert not K.v3_fit(960, 64, "row", t_bufs=3)[0] and "SBUF" in K.v3_fit(960, 64, "row", t_bufs=3)[1]
+    assert not K.v3_fit(960, 960, "row")[0] and K.v3_fit(960, 192, "row")[0]   # rows on every partition: I x 4 B
+    assert K.v3_fit(960, 960, "chunk", s_bufs=2)[0] and K.v3_fit(960, 64, "chunk", pv_bufs=4)[0]
+    K = tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_S_BUFS="2")
+    ok, why = K._use_v3(960, H, D)
+    assert not ok and "plan rejects" in why and K._graph_fn(True, 960, H, D) is K._forward_fn
+    assert "K-24 v3: not used for N=960" in capsys.readouterr().out
+    assert K._use_v3(1024, H, D) == (True, "")                                 # 512-query unit there: 4 + 2 + 2 banks
+    K = tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_S_BUFS="2", BOLTZ_NEURON_K24_V3_UNIT="chunk")
+    assert all(K._use_v3(n, H, D)[0] for n in (544, 704, 960, 1024))
+    K = tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_I_CHUNK="1024")
+    assert [K._v3_chunk(n) for n in (544, 960, 1024)] == [544, 960, 1024]
+    assert K._use_v3(704, H, D)[0] and not K._use_v3(960, H, D)[0]          # one 960-row call: row unit SBUF
+    K = tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_I_CHUNK="192")
+    assert [K._v3_chunk(n) for n in (544, 960, 1024)] == [32, 192, 64]       # 192 divides 960 only; else I_CHUNK
+    assert K._use_v3(960, H, D)[0]
+
+
 def test_emulated_kernel_layouts():
     """k24v3_ref.Emulated in the kernel's HBM layouts (both nodes) = v3() of the natural layouts."""
     g = torch.Generator().manual_seed(3)
@@ -146,6 +202,30 @@ def test_module_graph_with_emulated_kernel(tri):
                 assert (res - z - o).abs().max() < 1e-5
 
 
+def test_module_graph_passes_the_tiling_knobs(tri):
+    """The V3_* tiling knobs reach every kernel call; V3_I_CHUNK = 1024 makes one call per graph (no torch.cat)."""
+    pytest.importorskip("boltz.model.layers.triangular_attention.attention")
+    B = bench()
+    torch.set_grad_enabled(False)
+    K = tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_UNIT="chunk", BOLTZ_NEURON_K24_V3_S_BUFS="2",
+            BOLTZ_NEURON_K24_V3_PV_BUFS="1", BOLTZ_NEURON_K24_V3_T_BUFS="3", BOLTZ_NEURON_K24_V3_TP_EVICT="alt",
+            BOLTZ_NEURON_K24_V3_SQ_ENGINE="dve", BOLTZ_NEURON_K24_V3_I_CHUNK="1024")
+    emu = R.Emulated()
+    K._kernel_v3 = lambda: emu
+    want = dict(unit="chunk", s_bufs=2, pv_bufs=1, tp_bufs=1, t_bufs=3, tp_evict="alt", sq_engine="dve",
+                bias_add="head", dge="none", gate_engine="exp")
+    for i, node in enumerate(B.NODES):
+        mod = B.randomize(B.node_class(node)(B.C_Z, B.C_HIDDEN, B.HEADS, inf=B.INF).eval(), 41 + i)
+        for n, pad in ((64, 7), (96, 0)):
+            z, mask = B.make_input(n, 3, pad)
+            emu.calls.clear()
+            o = B.k24_call(K._forward_fn_k24v3, mod, z, mask)
+            e = B.errors(o, B.reference64(mod, z, mask), n - pad)
+            assert e["rel_l2"] < 0.02 and torch.isfinite(o).all(), (node, n, pad, e)
+            assert [c["rows"] for c in emu.calls] == [n]
+            assert all({k: c[k] for k in want} == want for c in emu.calls), emu.calls
+
+
 def test_bench_knobs_accept_v3():
     B = bench()
     P = B.P
@@ -159,6 +239,17 @@ def test_bench_knobs_accept_v3():
     assert any("no effect without K24_IMPL=v2" in w for w in B.validate({P + "IMPL": "v3", P + "V2_NORM": "dve"})[1])
     names = [c["name"] for c in B.build_matrix()]
     assert "K24_IMPL=v3" in names and "K24_IMPL=v3+K24_V3_BIAS_ADD=pair" in names
+    for knob, val in (("V3_UNIT", "chunk"), ("V3_PV_BUFS", "1"), ("V3_TP_EVICT", "alt"), ("V3_SQ_ENGINE", "dve"),
+                      ("V3_I_CHUNK", "192")):
+        assert B.validate({P + "IMPL": "v3", P + knob: val}) == ([], []), knob
+        assert any("no effect without K24_IMPL=v3" in w for w in B.validate({P + knob: val})[1]), knob
+        assert f"K24_IMPL=v3+K24_{knob}={val}" in names, knob
+    assert any("valid" in e for e in B.validate({P + "IMPL": "v3", P + "V3_T_BUFS": "1"})[0])
+    w = B.validate({P + "IMPL": "v3", P + "V3_S_BUFS": "2"})[1]
+    assert any("do not fit" in x and "N = 544, 704, 960" in x for x in w), w
+    assert B.validate({P + "IMPL": "v3", P + "V3_S_BUFS": "2", P + "V3_UNIT": "chunk"}) == ([], [])
+    w = B.validate({P + "IMPL": "v3", P + "V3_I_CHUNK": "1024"})[1]
+    assert any("N = 960" in x for x in w), w
 
 
 @pytest.mark.parametrize("env, J, start, impl, unit", [
@@ -168,6 +259,12 @@ def test_bench_knobs_accept_v3():
     ({"BOLTZ_NEURON_K24_IMPL": "v3", "BOLTZ_NEURON_K24_V3_BIAS_ADD": "pair"}, 1024, False, "v3", "chunk"),
     ({"BOLTZ_NEURON_K24_IMPL": "v3", "BOLTZ_NEURON_K62_MAX_N": "384"}, 416, True, "v3", "row"),
     ({"BOLTZ_NEURON_K24_IMPL": "v3"}, 1000, True, "cte", None),
+    ({"BOLTZ_NEURON_K24_IMPL": "v3", "BOLTZ_NEURON_K24_V3_S_BUFS": "2"}, 960, True, "cte", None),
+    ({"BOLTZ_NEURON_K24_IMPL": "v3", "BOLTZ_NEURON_K24_V3_S_BUFS": "2", "BOLTZ_NEURON_K24_V3_UNIT": "chunk",
+      "BOLTZ_NEURON_K24_V3_I_CHUNK": "1024", "BOLTZ_NEURON_K24_V3_TP_EVICT": "alt"}, 960, False, "v3", "chunk"),
+    ({"BOLTZ_NEURON_K24_IMPL": "v3", "BOLTZ_NEURON_K24_V3_I_CHUNK": "192", "BOLTZ_NEURON_K24_V3_PV_BUFS": "1",
+      "BOLTZ_NEURON_K24_V3_SQ_ENGINE": "dve"}, 960, True, "v3", "row"),
+    ({"BOLTZ_NEURON_K24_IMPL": "v3", "BOLTZ_NEURON_K24_V3_I_CHUNK": "1024"}, 960, True, "cte", None),
 ])
 def test_bench_expected_matches_effective(tri, env, J, start, impl, unit):
     """The bench's restatement of the dispatch rule (_expected) agrees with what the module does (_effective)."""
@@ -176,6 +273,8 @@ def test_bench_expected_matches_effective(tri, env, J, start, impl, unit):
     eff, exp = B._effective(K, start, J), B._expected(env, J, start)
     assert {k: (exp[k], eff[k]) for k in exp if k in eff and eff[k] != exp[k]} == {}
     assert (eff["impl"], eff["v3_unit"]) == (impl, unit)
+    if impl == "v3":
+        assert eff["kernel_calls"] * eff["v3_rows_per_call"] == J and eff["rows_per_call"] == [eff["v3_rows_per_call"]]
 
 
 def test_compile_only_assumes_the_pair_mask(tri, monkeypatch):
