@@ -15,7 +15,7 @@ from boltz_neuron import nki_strict as S  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 H, D = 4, 32
-V3_KNOBS = ("UNIT", "S_BUFS", "PV_BUFS", "TP_BUFS", "T_BUFS", "TP_EVICT", "SQ_ENGINE", "I_CHUNK")
+V3_KNOBS = ("UNIT", "S_BUFS", "PV_BUFS", "TP_BUFS", "T_BUFS", "TP_EVICT", "SQ_ENGINE", "I_CHUNK", "PV")
 ENV = ("BOLTZ_NEURON_K24_IMPL", "BOLTZ_NEURON_K24_V3_BIAS_ADD", "BOLTZ_NEURON_K24_V3_GATE", "BOLTZ_NEURON_K62_MAX_N",
        "BOLTZ_NEURON_K24_I_CHUNK", "NEURON_LOGICAL_NC_CONFIG", "BOLTZ_NEURON_K24_LAYOUT",
        *("BOLTZ_NEURON_K24_V3_" + k for k in V3_KNOBS))
@@ -69,6 +69,11 @@ def test_impl_v3_dispatch(tri):
     assert tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_GATE="Exp_Act").V3_GATE == "exp_act"
     with pytest.raises(ValueError, match="BOLTZ_NEURON_K24_V3_GATE"):
         tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_GATE="dve")
+    assert K.V3_PV == "pt" and tri(BOLTZ_NEURON_K24_V3_PV="").V3_PV == "pt"      # default: today's PV layout
+    assert tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_PV=" VStat ").V3_PV == "vstat"
+    for bad in ("v", "pv", "stat", "1"):
+        with pytest.raises(ValueError, match="BOLTZ_NEURON_K24_V3_PV"):
+            tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_PV=bad)
 
 
 def test_unsupported_shapes_fall_back(tri, capsys):
@@ -174,6 +179,13 @@ def test_emulated_kernel_layouts():
                 scale=D ** -0.5, transposed=True)
     assert torch.equal(o, ref) and torch.equal(oT.transpose(0, 1), ref)
     assert [c["transposed"] for c in emu.calls] == [False, True]
+    # pv="vstat": the emulator rounds O and l to bf16 before 1 / l, as the kernel does
+    ref_b = R.v3(q, k, v, gp, tri_, tok, rows, H, shift="row", g_pre=True, o_bf16=True)
+    ob = emu[2](R.fuse(q, k, v, gp, H), tri_, *args, scale=D ** -0.5, pv="vstat")
+    assert torch.equal(ob, ref_b) and not torch.equal(ob, ref) and R.rel_l2(ob, ref) < 1e-2
+    assert [c["pv"] for c in emu.calls] == ["pt", "pt", "vstat"]
+    with pytest.raises(AssertionError):
+        emu[2](R.fuse(q, k, v, gp, H), tri_, *args, scale=D ** -0.5, pv="v")
 
 
 def test_module_graph_with_emulated_kernel(tri):
@@ -182,8 +194,9 @@ def test_module_graph_with_emulated_kernel(tri):
     pytest.importorskip("boltz.model.layers.triangular_attention.attention")
     B = bench()
     torch.set_grad_enabled(False)
-    for ba, chunk in (("head", "16"), ("pair", "64")):
-        K = tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_I_CHUNK=chunk, BOLTZ_NEURON_K24_V3_BIAS_ADD=ba)
+    for ba, chunk, pv in (("head", "16", "pt"), ("pair", "64", "pt"), ("head", "32", "vstat")):
+        K = tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_I_CHUNK=chunk, BOLTZ_NEURON_K24_V3_BIAS_ADD=ba,
+                BOLTZ_NEURON_K24_V3_PV=pv)
         emu = R.Emulated()
         K._kernel_v3 = lambda: emu
         for i, node in enumerate(B.NODES):
@@ -198,7 +211,7 @@ def test_module_graph_with_emulated_kernel(tri):
                 assert [c["rows"] for c in emu.calls] == [ic] * (n // ic)
                 assert all(c["J"] == n and c["transposed"] is (node == "end") and c["bias_add"] == ba
                            and c["unit"] == "row" and c["dge"] == "none" and c["gate_engine"] == "exp"
-                           for c in emu.calls), emu.calls
+                           and c["pv"] == pv for c in emu.calls), emu.calls
                 res = B.k24_call(K._res_wrap(K._forward_fn_k24v3), mod, z, mask)
                 assert (res - z - o).abs().max() < 1e-5
 
@@ -238,6 +251,9 @@ def test_bench_knobs_accept_v3():
                for w in B.validate({P + "IMPL": "v3", P + "PT": "pe"})[1])
     assert any("K62_V3_MIN_N" in w for w in B.validate({P + "IMPL": "v3", "BOLTZ_NEURON_K62_V3_MIN_N": "544"})[1])
     assert any("no effect without K24_IMPL=v2" in w for w in B.validate({P + "IMPL": "v3", P + "V2_NORM": "dve"})[1])
+    assert B.validate({P + "IMPL": "v3", P + "V3_PV": "vstat"}) == ([], [])
+    assert any("valid" in e for e in B.validate({P + "IMPL": "v3", P + "V3_PV": "stat"})[0])
+    assert any("no effect without K24_IMPL=v3" in w for w in B.validate({P + "V3_PV": "vstat"})[1])
     names = [c["name"] for c in B.build_matrix()]
     assert "K24_IMPL=v3" in names and "K24_IMPL=v3+K24_V3_BIAS_ADD=pair" in names
     for knob, val in (("V3_UNIT", "chunk"), ("V3_PV_BUFS", "1"), ("V3_TP_EVICT", "alt"), ("V3_SQ_ENGINE", "dve"),
@@ -251,6 +267,7 @@ def test_bench_knobs_accept_v3():
     assert B.validate({P + "IMPL": "v3", P + "V3_S_BUFS": "2", P + "V3_UNIT": "chunk"}) == ([], [])
     w = B.validate({P + "IMPL": "v3", P + "V3_I_CHUNK": "1024"})[1]
     assert any("N = 960" in x for x in w), w
+    assert "K24_IMPL=v3+K24_V3_PV=vstat" in names
 
 
 @pytest.mark.parametrize("env, J, start, impl, unit", [
@@ -266,6 +283,8 @@ def test_bench_knobs_accept_v3():
     ({"BOLTZ_NEURON_K24_IMPL": "v3", "BOLTZ_NEURON_K24_V3_I_CHUNK": "192", "BOLTZ_NEURON_K24_V3_PV_BUFS": "1",
       "BOLTZ_NEURON_K24_V3_SQ_ENGINE": "dve"}, 960, True, "v3", "row"),
     ({"BOLTZ_NEURON_K24_IMPL": "v3", "BOLTZ_NEURON_K24_V3_I_CHUNK": "1024"}, 960, True, "cte", None),
+    ({"BOLTZ_NEURON_K24_IMPL": "v3", "BOLTZ_NEURON_K24_V3_PV": "vstat"}, 960, False, "v3", "row"),
+    ({"BOLTZ_NEURON_K24_V3_PV": "vstat"}, 960, True, "cte", None),
 ])
 def test_bench_expected_matches_effective(tri, env, J, start, impl, unit):
     """The bench's restatement of the dispatch rule (_expected) agrees with what the module does (_effective)."""

@@ -87,6 +87,11 @@ if V3_BIAS_ADD not in ("head", "pair"):
 V3_GATE = os.environ.get("BOLTZ_NEURON_K24_V3_GATE", "exp").strip().lower() or "exp"
 if V3_GATE not in ("exp", "exp_act", "act", "gps"):
     raise ValueError(f"BOLTZ_NEURON_K24_V3_GATE={V3_GATE!r}: valid 'exp' (default), 'exp_act', 'act' or 'gps'")
+# V3_PV: layout of v3's PV matmuls (k24v3_attention pv): pt (default) = P^T stationary, [V | 1] moving (33 columns);
+# vstat (opt-in) = [V | 1] stationary, P^T moving (512 queries), O'^T rounded to bf16 and PE-transposed back.
+V3_PV = os.environ.get("BOLTZ_NEURON_K24_V3_PV", "pt").strip().lower() or "pt"
+if V3_PV not in ("pt", "vstat"):
+    raise ValueError(f"BOLTZ_NEURON_K24_V3_PV={V3_PV!r}: valid 'pt' (default) or 'vstat'")
 V3_MAX_N = 1024           # k24v3_kernel.plan's limit
 V3_ROW_MAX_N = 960        # SBUF: the one-row score unit fits up to 960 tokens (183 KiB / partition); 512-query chunks
                           # above
@@ -441,12 +446,12 @@ def _v3_plan():
     return _v3_plan_mod
 
 
-def v3_fit(J, ic, unit, s_bufs=1, pv_bufs=2, tp_bufs=1, t_bufs=2):
+def v3_fit(J, ic, unit, s_bufs=1, pv_bufs=2, tp_bufs=1, t_bufs=2, pv="pt"):
     """(one v3 call of ic pair rows at N = J fits the PSUM bank map and the SBUF budget, reason if not)."""
     KK = _v3_plan()
-    kw = f"unit={unit} s_bufs={s_bufs} pv_bufs={pv_bufs} tp_bufs={tp_bufs} t_bufs={t_bufs}"
+    kw = f"unit={unit} s_bufs={s_bufs} pv_bufs={pv_bufs} tp_bufs={tp_bufs} t_bufs={t_bufs} pv={pv}"
     try:
-        KK.plan(ic, J, unit=unit, s_bufs=s_bufs, pv_bufs=pv_bufs, tp_bufs=tp_bufs)
+        KK.plan(ic, J, unit=unit, s_bufs=s_bufs, pv_bufs=pv_bufs, tp_bufs=tp_bufs, pv=pv)
     except AssertionError as e:
         return False, f"N={J} {kw}: k24v3_kernel.plan rejects it (PSUM banks / shape: {e})"
     sb = KK.sbuf_bytes(J, ic, unit, t_bufs=t_bufs, pv_bufs=pv_bufs)[1]
@@ -471,7 +476,7 @@ def v3_supported(J, D, H, ic, lnc=None, inf=1e9):
         return False, f"rows per call {ic}"
     if inf != 1e9:
         return False, f"inf={inf} (the kernel folds the key mask with 1e9)"
-    return v3_fit(J, ic, _v3_unit(J), V3_S_BUFS, V3_PV_BUFS, V3_TP_BUFS, V3_T_BUFS)
+    return v3_fit(J, ic, _v3_unit(J), V3_S_BUFS, V3_PV_BUFS, V3_TP_BUFS, V3_T_BUFS, V3_PV)
 
 
 def _v3_unit(J):
@@ -529,7 +534,8 @@ def _forward_fn_k24v3(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
     kern = _kernel_v3()[LNC]
     dge = _kernel_opts(J)["k24_dge"]
     kw = dict(unit=_v3_unit(J), s_bufs=V3_S_BUFS, pv_bufs=V3_PV_BUFS, tp_bufs=V3_TP_BUFS, t_bufs=V3_T_BUFS,
-              tp_evict=V3_TP_EVICT, bias_add=V3_BIAS_ADD, sq_engine=V3_SQ_ENGINE, dge=dge, gate_engine=V3_GATE)
+              tp_evict=V3_TP_EVICT, bias_add=V3_BIAS_ADD, sq_engine=V3_SQ_ENGINE, dge=dge, gate_engine=V3_GATE,
+              pv=V3_PV)
     outs = [kern(qkvg[c], tri, tok, rows[c], scale=1.0 / math.sqrt(D), transposed=not starting, **kw)
             for c in range(nc)]
     o = torch.cat(outs, 0 if starting else 1) if nc > 1 else outs[0]                     # [A, Bn, H D]

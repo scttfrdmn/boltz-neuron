@@ -87,16 +87,23 @@ def test_simstrict_flags(mode, rule, monkeypatch):
 
 @pytest.mark.parametrize("J,n_real", [(32, 28), (64, 60), (128, 120), (256, 250)])
 @pytest.mark.parametrize("node", ["start", "end"])
-def test_kernel_matches_emulator(J, n_real, node):
+@pytest.mark.parametrize("pv", ["pt", "vstat"])
+def test_kernel_matches_emulator(J, n_real, node, pv):
+    """pv="vstat" against its own emulator (o_bf16=True: O and l rounded to bf16 before 1 / l), and within
+    GATE_O_BF16 of the default emulator's error against exact()."""
     import k24v3_sim as KS
     from test_k24v3_ref import pair, weights
     x, mask = pair(J, n_real)
     W = weights(x.shape[-1], 0)
     rows = None if J <= 64 else torch.tensor([0, 7, n_real - 1, n_real, J - 1])
-    r = KS.run(x, mask, W, node == "start", rows)
+    r = KS.run(x, mask, W, node == "start", rows, **({"pv": pv} if pv != "pt" else {}))
     assert r["finite"] and r["rel_emu"] <= KS.GATE_EMU, r
     assert r["rel_exact"] <= KS.GATE_EXACT * r["emu_rel_exact"] + 1e-7, r
     assert r["strict_errors"] == [] and r["strict_warn"] == [], r
+    if pv == "vstat":
+        assert r["o_bf16"] and r["rel_exact"] <= KS.GATE_O_BF16 * r["emu_pt_rel_exact"] + 1e-7 and r["ok"], r
+    else:
+        assert "o_bf16" not in r and r["ok"], r
 
 
 def test_device_gate_is_accuracy_only():
@@ -117,6 +124,13 @@ def test_device_gate_is_accuracy_only():
         assert KS.compare(o, *ins, device="neuron")["ok"] is dev_ok
     r = KS.compare(near, *ins, device="neuron")
     assert r["ok"] and r["rel_exact"] <= r["emu_rel_exact"]
+    # o_bf16 (pv="vstat"): gated against its own emulator, and at most GATE_O_BF16 x the default emulator's error
+    emb = R.v3(*ins, KS.H, shift="row", g_pre=True, o_bf16=True)
+    r = KS.compare(emb, *ins, o_bf16=True)
+    assert r["ok"] and r["rel_emu"] == 0.0 and r["emu_pt_rel_exact"] > 0
+    assert not KS.compare(emu, *ins, o_bf16=True)["rel_emu"] == 0.0
+    far_b = (emb.double() + 3.0 * (emb.double() - ex.double())).to(emu.dtype)
+    assert not KS.compare(far_b, *ins, o_bf16=True)["ok"]
 
 
 @pytest.mark.parametrize("kw", [{"unit": "chunk"}, {"pv_bufs": 1, "tp_evict": "alt"},
@@ -124,7 +138,8 @@ def test_device_gate_is_accuracy_only():
                                 {"unit": "chunk", "pv_bufs": 3}, {"offset": 3.0}, {"bias_add": "pair"},
                                 {"bias_add": "pair", "unit": "chunk", "s_bufs": 2}, {"sq_engine": "dve"},
                                 {"sq_engine": "gps"}, {"gate_engine": "gps"}, {"gate_engine": "act"},
-                                {"gate_engine": "exp_act"}], ids=str)
+                                {"gate_engine": "exp_act"}, {"pv": "vstat"},
+                                {"pv": "vstat", "unit": "chunk"}], ids=str)
 def test_kernel_knobs(kw):
     """Performance knobs do not change the numerics (J = 672: two score banks and a 32-row tail tile)."""
     import k24v3_sim as KS

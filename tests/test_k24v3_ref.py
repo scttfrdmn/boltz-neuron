@@ -108,6 +108,24 @@ def test_accuracy_vs_fp64(J, n_real, rows, starting):
         assert R.rel_l2(o, ref_mod) < 0.015 and R.rel_l2(o, ref_mod) <= R.rel_l2(oc, ref_mod) * 1.001
 
 
+@pytest.mark.parametrize("J,n_real,rows", CASES[1:], ids=[f"J{c[0]}" for c in CASES[1:]])
+def test_o_bf16(J, n_real, rows):
+    """o_bf16=True (the kernel's pv="vstat": O and l rounded to bf16 before 1 / l, padded rows too) stays within 2x the
+    default emulator's error against fp64 and changes only the core's last bits."""
+    (q, k, v, g, tri, tok, rr), _ = inputs(J, n_real, rows, True)
+    assert not bool(rr.all())                           # a padded row is in every case
+    ref = R.exact(q, k, v, g, tri, tok, rr, H, g_pre=True)
+    a = R.v3(q, k, v, g, tri, tok, rr, H, shift="row", g_pre=True)
+    b, db = R.v3(q, k, v, g, tri, tok, rr, H, shift="row", g_pre=True, o_bf16=True, detail=True)
+    ea, eb = R.rel_l2(a, ref), R.rel_l2(b, ref)
+    assert bool(torch.isfinite(b).all()) and not torch.equal(a, b)
+    assert eb <= 2.0 * ea and eb < 2 * V3_MAX, (ea, eb)
+    assert R.rel_l2(b, a) < 4e-3 and R.rel_l2(b[~rr], a[~rr]) < 4e-3
+    core = db["core"]                                   # o of real rows: num_bf16 / l_bf16 vs fp32
+    _, da = R.v3(q, k, v, g, tri, tok, rr, H, shift="row", g_pre=True, detail=True)
+    assert float(((core - da["core"]).abs() / da["core"].abs().clamp(min=1e-30)).max()) <= 2.0 ** -7
+
+
 def test_denominator_forms_agree():
     (q, k, v, g, tri, tok, rr), _ = inputs(416, 404, [0, 403, 404], True)
     a, da = R.v3(q, k, v, g, tri, tok, rr, H, denom="ones", detail=True)

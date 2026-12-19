@@ -106,6 +106,10 @@ KNOBS = (
     Knob(P + "V3_I_CHUNK", "0", sweep=("192",), kind="int", lo=0, hi=1024, requires=((P + "IMPL", "v3"),),
          note="v3 pair rows per call: 0 = K24_I_CHUNK's rule; else min(N, this) when it divides N (1024 = one call "
               "per graph; at 960 that fits SBUF only with V3_UNIT=chunk, 192 = 5 calls fits the row unit)"),
+    Knob(P + "V3_PV", "pt", ("pt", "vstat"), ("vstat",), requires=((P + "IMPL", "v3"),),
+         note="v3: PV matmul layout: pt = P^T stationary, [V | 1] moving (33 columns; window 12: weight-load bound); "
+              "vstat = [V | 1] stationary, P^T moving (512 queries), O'^T in bf16, PE-transposed back (O and l "
+              "rounded to bf16 before 1 / l); only with IMPL=v3"),
     Knob(P + "V2_BIAS_DVE", "0.75", ("0", "0.25", "0.3", "0.4", "0.5", "0.6", "0.7", "0.75", "0.8", "1"),
          ("0", "0.5", "1"), requires=((P + "IMPL", "v2"),),
          note="v2: fraction of score tiles whose bias the DVE adds (rest: identity matmul on the PE); only with "
@@ -589,7 +593,7 @@ def _effective(K, starting, J):
            "split": K.SPLIT, "pt_pe_max_n": K._PT_PE_MAX_N, "lnc": K.LNC, **K._kernel_opts(J),
            "impl": "v3" if v3 else ("v2" if v2 else "cte"), "v2_bias_dve": K.V2_BIAS_DVE, "v2_norm": K.V2_NORM,
            "v2_rowtile": K.V2_ROWTILE, "v2_bias": K.V2_BIAS, "v3_bias_add": K.V3_BIAS_ADD,
-           "v3_gate": K.V3_GATE, "v3_unit": K._v3_unit(J) if v3 else None,
+           "v3_gate": K.V3_GATE, "v3_pv": K.V3_PV, "v3_unit": K._v3_unit(J) if v3 else None,
            "v3_rows_per_call": K._v3_chunk(J) if v3 else None,
            **{"v3_" + n.lower(): getattr(K, "V3_" + n) for n in V3_KERNEL_KNOBS}}
     cte = sys.modules.get("boltz_neuron.k24nkilib.core.attention.attention_cte")
@@ -618,8 +622,9 @@ def _expected(env, J, starting):
         from boltz_neuron.k24_tri_attn import v3_fit
         impl = "v3" if (int(e["BOLTZ_NEURON_K62_MAX_N"]) < J <= 1024 and J % 32 == 0 and C_HIDDEN == 32
                         and HEADS == 4 and e["NEURON_LOGICAL_NC_CONFIG"] == "2"
-                        and v3_fit(J, v3_ic, v3_unit, *(int(e[P + "V3_" + n]) for n in V3_BUF_KNOBS))[0]) else "cte"
-    return {"impl": impl, "v3_bias_add": e[P + "V3_BIAS_ADD"], "v3_gate": e[P + "V3_GATE"],
+                        and v3_fit(J, v3_ic, v3_unit, *(int(e[P + "V3_" + n]) for n in V3_BUF_KNOBS),
+                                   pv=e[P + "V3_PV"])[0]) else "cte"
+    return {"impl": impl, "v3_bias_add": e[P + "V3_BIAS_ADD"], "v3_gate": e[P + "V3_GATE"], "v3_pv": e[P + "V3_PV"],
             "v3_unit": v3_unit if impl == "v3" else None, "v3_rows_per_call": v3_ic if impl == "v3" else None,
             **{"v3_" + n.lower(): (int(e[P + "V3_" + n]) if n in V3_BUF_KNOBS + ("I_CHUNK",) else e[P + "V3_" + n])
                for n in V3_KERNEL_KNOBS},
