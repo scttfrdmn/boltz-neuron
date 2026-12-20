@@ -19,10 +19,12 @@ F = 512          # pairs per chunk: one fp32 PSUM bank on NeuronCore-v3
 EPS = 1e-5       # nn.LayerNorm default (Boltz norm_in / norm_out)
 FP32 = nl.float32
 BF16 = nl.bfloat16
-# LayerNorm 1 / sqrt(var + eps): "act" = ACT rsqrt (default); "dve" = DVE (var + eps) ^ -0.5. The rsqrt and the gate
-# sigmoid sit in different ACT tables: the perf model (SDK 2.34, N = 416) counts 1.7 / 1.2 / 2.5 ACT_TABLE_LOAD per
-# 512-pair chunk in prologue / epilogue(res) / mid with "act" (tutorial #80); "dve" leaves ACT the sigmoid table.
-RSTD_MODES = ("act", "dve")
+# LayerNorm 1 / sqrt(var + eps): "act" = ACT rsqrt (default); "gps" = the same activation on GpSimd ([128, ns]
+# elements per chunk; GpSimd is otherwise idle here). The rsqrt and the gate sigmoid sit in different ACT tables: the
+# perf model (SDK 2.34, N = 416) counts 1.7 / 1.2 / 2.5 ACT_TABLE_LOAD per 512-pair chunk in prologue / epilogue(res)
+# / mid with "act" (tutorial #80); "gps" leaves ACT the sigmoid table. A DVE (var + eps) ^ -0.5 passes nki.simulate
+# but neuronx-cc 2.34 rejects pow in tensor_scalar.
+RSTD_MODES = ("act", "gps")
 
 
 def _shard():
@@ -73,11 +75,9 @@ def _layer_norm_pm(src, ns, lw4, lb4, rstd="act"):
         nisa.bn_stats(dst=st[:, t, :], data=src[:, t, :])
         nisa.bn_aggr(dst=ag[:, t, :], data=st[:, t, :])
     rs = nl.ndarray((P, ns), dtype=FP32, buffer=nl.sbuf)
-    if rstd == "dve":       # no ACT table switch between this and the gate sigmoid (RSTD_MODES)
-        nisa.tensor_scalar(dst=rs, data=ag[:, :, 1], op0=nl.add, operand0=EPS, op1=nl.power, operand1=-0.5,
-                           engine=nisa.vector_engine)
-    else:
-        nisa.activation(dst=rs, op=nl.rsqrt, data=ag[:, :, 1], bias=EPS)
+    # rstd="gps": no ACT table switch between this and the gate sigmoid (RSTD_MODES)
+    nisa.activation(dst=rs, op=nl.rsqrt, data=ag[:, :, 1], bias=EPS,
+                    **({"engine": nisa.gpsimd_engine} if rstd == "gps" else {}))
     nm = nl.ndarray((P, ns), dtype=FP32, buffer=nl.sbuf)
     nisa.scalar_tensor_tensor(dst=nm, data=ag[:, :, 0], op0=nl.multiply, operand0=-1.0, op1=nl.multiply, operand1=rs)
     xh = nl.ndarray((P, ns, C), dtype=FP32, buffer=nl.sbuf)

@@ -149,7 +149,7 @@ def supported(x, *tensors, device_types=("neuron",)):
 
 _DEVICE_TYPES = ("neuron",)   # tests set ("cpu",) together with an emulated KERNELS
 MID_MODES = ("split", "fused")
-RSTD_MODES = ("act", "dve")     # = trimul_nki_kernels.RSTD_MODES (that module needs the Neuron SDK)
+RSTD_MODES = ("act", "gps")     # = trimul_nki_kernels.RSTD_MODES (that module needs the Neuron SDK)
 
 
 def _ok(x, *tensors):
@@ -255,8 +255,8 @@ def install(kernels=None, mid="split", tail="stock", msa="stock", rstd="act"):
     `mid`: how `_tm_mid` runs (make_slots). `tail`: "stock" = `_tail_plus_pro` keeps the previous prologue inside
     its graph (faster on the device, see the module docstring); "nki" = the NKI prologue there too. `msa`: the same
     choice for the MSA layer graph `_msa_mtr_opm_pro`. `rstd`: the kernels' LayerNorm 1 / sqrt, "act" (ACT rsqrt) or
-    "dve" ((var + eps) ^ -0.5 on DVE, no ACT table switch to the gate sigmoid; trimul_nki_kernels.RSTD_MODES); "act"
-    calls the kernels exactly as before."""
+    "gps" (the rsqrt on GpSimd, no ACT table switch to the gate sigmoid; trimul_nki_kernels.RSTD_MODES); "act" calls
+    the kernels exactly as before."""
     if rstd not in RSTD_MODES:
         raise ValueError(f"rstd={rstd!r}: one of {RSTD_MODES}")
     if mid not in MID_MODES:

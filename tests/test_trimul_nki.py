@@ -393,10 +393,10 @@ def test_install_patches_every_loaded_copy_and_drops_compiled_graphs(clean, monk
         sys.modules.pop("patches", None)
 
 
-@pytest.mark.parametrize("env,rstd", ((None, "act"), ("act", "act"), ("DVE", "dve")))
+@pytest.mark.parametrize("env,rstd", ((None, "act"), ("act", "act"), ("GPS", "gps")))
 def test_rstd_env_reaches_every_kernel(env, rstd, clean, monkeypatch):
-    """BOLTZ_NEURON_TRIMUL_NKI_RSTD: "act" (default) calls the kernels exactly as before (no rstd kwarg); "dve"
-    passes rstd="dve" to all three."""
+    """BOLTZ_NEURON_TRIMUL_NKI_RSTD: "act" (default) calls the kernels exactly as before (no rstd kwarg); "gps"
+    passes rstd="gps" to all three."""
     seen = {}
 
     def kernels(lnc):
@@ -424,4 +424,4 @@ def test_rstd_env_reaches_every_kernel(env, rstd, clean, monkeypatch):
 
 def test_rstd_mode_invalid(clean):
     with pytest.raises(ValueError, match="rstd"):
-        T.install(kernels=emulated_kernels(dict(clean), {}), rstd="gps")
+        T.install(kernels=emulated_kernels(dict(clean), {}), rstd="dve")
