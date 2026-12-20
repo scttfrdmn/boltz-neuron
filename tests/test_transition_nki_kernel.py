@@ -52,6 +52,7 @@ def test_strict_trace_clean(n):
 
 @pytest.mark.parametrize("kw", [dict(hidden="stock"), dict(rsqrt_engine="act"), dict(xhat_engine="dve"),
                                 dict(ob_engine="act"), dict(lookahead=False), dict(residual=False), dict(dge="auto"),
+                                dict(dge="hw"), dict(dge="hwsplit"), dict(dge="hwact"), dict(lookahead=(1, 3)),
                                 dict(hidden="stock", xhat_engine="dve", ob_engine="act", lookahead=False)], ids=str)
 @pytest.mark.parametrize("n", [48, 416])
 def test_strict_trace_knobs(n, kw):

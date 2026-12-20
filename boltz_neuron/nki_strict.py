@@ -414,6 +414,7 @@ def _make_fake():
     nisa.get_nc_version = lambda: "nc_version.gen3"
     for e in ("scalar_engine", "vector_engine", "gpsimd_engine", "tensor_engine", "sync_engine"):
         setattr(nisa, e, f"engine.{e}")
+    nisa.engine = _Names("engine")
 
     def count(op):
         tr = _T["tr"]

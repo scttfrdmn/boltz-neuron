@@ -64,6 +64,7 @@ BANK = 2048      # bytes per partition per PSUM bank
 NBANKS = 8
 BANKS = {"H": (0, 2), "O": (4, 5), "T": 6}
 HALF = BANK // 2  # 2-byte elements per bank
+DGE = ("none", "auto", "hw", "hwsplit", "hwact")
 
 
 def plan(nn, nprog=2):
@@ -148,16 +149,26 @@ def pair_transition(z, ln_w, ln_b, w1, w2, w3, residual=True, hidden="fused", rs
     engine runs its queue in order): (fa, ta) = issue the next chunk's load + LayerNorm after hidden block fa's gate
     and its x^T transposes after block ta's fc3 (-1: before this chunk's hidden loop); True = (-1, -1); False / None =
     no lookahead (each chunk's front end at its start).
-    dge: "none" = DMA descriptors prebuilt (as k24v3), "auto" = the compiler's choice."""
+    dge (per-chunk z / out DMAs; weights always "none"): "none" = descriptors prebuilt (as k24v3), "auto" = the
+    compiler's choice (software DGE on Pool), "hw" = hardware DGE issued by the sync engine, "hwsplit" = that with
+    loads on DMA engines 0-7 and stores on 8-15, "hwact" = stores issued by the Scalar engine."""
     NN, Cz = z.shape
     H = w1.shape[0]
     assert Cz == C and H == NH * P and NN % P == 0, (z.shape, w1.shape)
     assert tuple(w2.shape) == (H, C) and tuple(w3.shape) == (C, H) and tuple(ln_w.shape) == (C,), (w2.shape, w3.shape)
     assert hidden in ("fused", "stock") and rsqrt_engine in ("gps", "act"), (hidden, rsqrt_engine)
-    assert xhat_engine in ("act", "dve") and ob_engine in ("act", "dve") and dge in ("none", "auto"), (
+    assert xhat_engine in ("act", "dve") and ob_engine in ("act", "dve") and dge in DGE, (
         xhat_engine, ob_engine, dge)
     dve, gps = nisa.vector_engine, nisa.gpsimd_engine
     dkw = {"dge_mode": nisa.dge_mode.none} if dge == "none" else {}
+    lkw, skw = dkw, dkw                                # per-chunk z loads / out stores
+    if dge in ("hw", "hwsplit", "hwact"):              # hardware DGE, descriptors from the (idle) sync engine
+        lkw = {"dge_mode": nisa.dge_mode.hwdge, "engine": nisa.engine.sync}
+        skw = {"dge_mode": nisa.dge_mode.hwdge, "engine": nisa.engine.scalar if dge == "hwact" else nisa.engine.sync}
+        if dge == "hwsplit":                           # loads on DMA engines 0-7, stores on 8-15
+            lkw = dict(lkw, dma_engines=0x00FF)
+            skw = dict(skw, dma_engines=0xFF00)
+        dkw = {"dge_mode": nisa.dge_mode.none}
     out = nl.ndarray((NN, C), dtype=z.dtype, buffer=nl.shared_hbm)
     w1t, w2t, w3t, lwc, lbc = _load_weights(w1, w2, w3, ln_w, ln_b, dkw)
     nprog, pid = _shard()
@@ -167,7 +178,7 @@ def pair_transition(z, ln_w, ln_b, w1, w2, w3, residual=True, hidden="fused", rs
         """Load + LayerNorm statistics + xhat (pair-major fp16) of one chunk."""
         ns = f // P
         zt = nl.ndarray((P, NS, C), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.dma_copy(dst=zt[0:P, 0:ns, 0:C], src=_pm_view(z, p0, ns), **dkw)
+        nisa.dma_copy(dst=zt[0:P, 0:ns, 0:C], src=_pm_view(z, p0, ns), **lkw)
         st = nl.ndarray((P, NS, 6), dtype=nl.float32, buffer=nl.sbuf)
         ag = nl.ndarray((P, NS, 2), dtype=nl.float32, buffer=nl.sbuf)
         for t in range(ns):
@@ -251,7 +262,7 @@ def pair_transition(z, ln_w, ln_b, w1, w2, w3, residual=True, hidden="fused", rs
                                    op=nl.add, engine=dve)
             else:
                 nisa.tensor_copy(dst=res[0:P, r:r + m, 0:C], src=tq[0:P, 0:m, 0:C], engine=dve)
-        nisa.dma_copy(dst=_pm_view(out, p0, ns), src=res[0:P, 0:ns, 0:C], **dkw)
+        nisa.dma_copy(dst=_pm_view(out, p0, ns), src=res[0:P, 0:ns, 0:C], **skw)
 
     if lookahead is True:
         lookahead = (-1, -1)
