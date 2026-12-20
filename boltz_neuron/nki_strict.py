@@ -200,6 +200,13 @@ class Tile:
     def permute(self, dims):
         return self.view().permute(dims)
 
+    def ap(self, pattern=None, offset=0, **kw):
+        """An access pattern over an HBM tensor (a DMA operand): the whole tile. HBM reads are not checked, so only
+        on-chip operands need exact regions; .ap() on SBUF / PSUM is not modelled."""
+        if self.buffer != "hbm":
+            raise TypeError("nki_strict: .ap() is modelled on HBM tensors only")
+        return self.view()
+
 
 class View:
     def __init__(self, tile, idx, post=()):
@@ -474,6 +481,8 @@ def _make_fake():
         "nc_stream_shuffle": (("dst",), ("src",), ("src", "dst")),
         "iota": (("dst",), (), ("dst",)),
         "tensor_partition_reduce": (("dst",), ("data",), ("dst", "op", "data")),
+        "bn_stats": (("dst",), ("data",), ("dst", "data")),
+        "bn_aggr": (("dst",), ("data",), ("dst", "data")),
     }
     for op, (dsts, srcs, params) in specs.items():
         fn = simple(op, dsts, srcs)
