@@ -97,6 +97,7 @@ def _load() -> None:
     from boltz_neuron import sp_fused_step  # noqa: F401
     from boltz_neuron import sp_trimul_layout  # noqa: F401
     from boltz_neuron import sp_trimul_nki  # noqa: F401  (order=1: after trimul-layout, wraps its prologue)
+    from boltz_neuron import sp_transition_nki  # noqa: F401  (order=2: layer tail / MSA pair transition kernel)
     from boltz_neuron import sp_launch_counter  # noqa: F401  (order=100: the outermost sample() wrapper)
 
     register_info(

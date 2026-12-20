@@ -95,7 +95,7 @@ def compile_kernel(a):
         # fc1 / fc2 / fc3 weights, one LNC=2 call over all N*N pairs (--j = N)
         from boltz_neuron.transition_nki_kernel import compile_args, pair_transition
         args = compile_args(J)
-        kw = json.loads(a.t_kw)
+        kw = {k: tuple(v) if isinstance(v, list) else v for k, v in json.loads(a.t_kw).items()}   # lookahead
         fn = pair_transition
     else:
         from boltz_neuron.k24nkilib.core.attention.attention_cte import attention_cte
