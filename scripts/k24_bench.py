@@ -110,6 +110,13 @@ KNOBS = (
          note="v3: PV matmul layout: pt = P^T stationary, [V | 1] moving (33 columns; window 12: weight-load bound); "
               "vstat = [V | 1] stationary, P^T moving (512 queries), O'^T in bf16, PE-transposed back (O and l "
               "rounded to bf16 before 1 / l); only with IMPL=v3"),
+    Knob(P + "V3_GATE_MUL", "gps", ("gps", "dve"), ("dve",), requires=((P + "IMPL", "v3"),),
+         note="v3: epilogue gate multiply: gps = GpSimd (window 12: ~5 ms per call per core at 960); dve = one DVE "
+              "scalar_tensor_tensor per head, (O * 1/l) * g from PSUM; only with IMPL=v3"),
+    Knob(P + "V3_DMA", "row", ("row", "coalesced", "coalesced_hw"), ("coalesced", "coalesced_hw"),
+         requires=((P + "IMPL", "v3"),),
+         note="v3: per-row loads / stores: row = one DMA per 128-row tile (16 per row at 960); coalesced = the full "
+              "tiles in one access pattern (4 per row); coalesced_hw = stores on the ACT queue's HWDGE; only IMPL=v3"),
     Knob(P + "V2_BIAS_DVE", "0.75", ("0", "0.25", "0.3", "0.4", "0.5", "0.6", "0.7", "0.75", "0.8", "1"),
          ("0", "0.5", "1"), requires=((P + "IMPL", "v2"),),
          note="v2: fraction of score tiles whose bias the DVE adds (rest: identity matmul on the PE); only with "
@@ -593,7 +600,8 @@ def _effective(K, starting, J):
            "split": K.SPLIT, "pt_pe_max_n": K._PT_PE_MAX_N, "lnc": K.LNC, **K._kernel_opts(J),
            "impl": "v3" if v3 else ("v2" if v2 else "cte"), "v2_bias_dve": K.V2_BIAS_DVE, "v2_norm": K.V2_NORM,
            "v2_rowtile": K.V2_ROWTILE, "v2_bias": K.V2_BIAS, "v3_bias_add": K.V3_BIAS_ADD,
-           "v3_gate": K.V3_GATE, "v3_pv": K.V3_PV, "v3_unit": K._v3_unit(J) if v3 else None,
+           "v3_gate": K.V3_GATE, "v3_pv": K.V3_PV, "v3_gate_mul": K.V3_GATE_MUL, "v3_dma": K.V3_DMA,
+           "v3_unit": K._v3_unit(J) if v3 else None,
            "v3_rows_per_call": K._v3_chunk(J) if v3 else None,
            **{"v3_" + n.lower(): getattr(K, "V3_" + n) for n in V3_KERNEL_KNOBS}}
     cte = sys.modules.get("boltz_neuron.k24nkilib.core.attention.attention_cte")
@@ -625,6 +633,7 @@ def _expected(env, J, starting):
                         and v3_fit(J, v3_ic, v3_unit, *(int(e[P + "V3_" + n]) for n in V3_BUF_KNOBS),
                                    pv=e[P + "V3_PV"])[0]) else "cte"
     return {"impl": impl, "v3_bias_add": e[P + "V3_BIAS_ADD"], "v3_gate": e[P + "V3_GATE"], "v3_pv": e[P + "V3_PV"],
+            "v3_gate_mul": e[P + "V3_GATE_MUL"], "v3_dma": e[P + "V3_DMA"],
             "v3_unit": v3_unit if impl == "v3" else None, "v3_rows_per_call": v3_ic if impl == "v3" else None,
             **{"v3_" + n.lower(): (int(e[P + "V3_" + n]) if n in V3_BUF_KNOBS + ("I_CHUNK",) else e[P + "V3_" + n])
                for n in V3_KERNEL_KNOBS},

@@ -139,7 +139,7 @@ def sbuf_bytes(J, I, unit="row", t_bufs=2, x_bufs=3, pv_bufs=2):
 @nki.jit
 def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.0, unit="row", s_bufs=1, pv_bufs=2,
                     tp_bufs=1, t_bufs=2, tp_evict="dve", bias_add="head", sq_engine="act", dge="none",
-                    gate_engine="exp", pv="pt"):
+                    gate_engine="exp", pv="pt", gate_mul="gps", dma="row"):
     """softmax(scale q k^T + bias) v * sigmoid(g) per pair row and head; see the module docstring.
     unit: "row" = one score / exp instruction per (key tile, head) over all J queries (P^T double-buffered per row),
     "chunk" = per 512 queries. s_bufs / pv_bufs / tp_bufs: PSUM buffers (score tiles per head, PV groups, transpose
@@ -156,7 +156,14 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
     pv: layout of the PV matmuls. pt (default) = P^T stationary (<= 128 queries), [V | 1] moving (33 columns), one
     128 x 128 weight load per (row, head, query block, key tile); vstat = [V | 1] stationary, P^T moving (<= 512
     queries) into O'^T, then a bf16 eviction and one bf16 PE transpose per (head, 128-query block) back to [q, 33]
-    before the same epilogue (O and l rounded to bf16 before 1 / l; module docstring)."""
+    before the same epilogue (O and l rounded to bf16 before 1 / l; module docstring).
+    gate_mul: the epilogue's gate multiply. gps (default) = O / l on DVE into fp32 SBUF, then the gate multiply on
+    GpSimd (window 12, N=960: ~5 ms per call per core on GpSimd); dve = one DVE scalar_tensor_tensor per head,
+    (O * 1/l) * g straight from PSUM (same operations and order, nothing on GpSimd).
+    dma: the per-row natural-block loads and output stores. row (default) = one DMA per key tile / query block (2 x 8
+    per row at 960, all on the sync queue; window 12: Sync alone ~5 ms per call per core); coalesced = the 128-row
+    tiles in one access pattern plus the tail tile (2 + 2 per row at 960; same bytes and descriptors); coalesced_hw =
+    coalesced, with the stores on the ACT queue's hardware DGE (dge_mode=hwdge, engine=scalar)."""
     if transposed:
         J, I, F = qkvg.shape
     else:
@@ -168,7 +175,8 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
     assert tp_evict in ("dve", "act", "alt") and bias_add in ("head", "pair") and sq_engine in ("act", "dve", "gps"), (
         tp_evict, bias_add, sq_engine)
     assert gate_engine in ("exp", "exp_act", "act", "gps"), gate_engine
-    assert pv in ("pt", "vstat"), pv
+    assert pv in ("pt", "vstat") and gate_mul in ("gps", "dve"), (pv, gate_mul)
+    assert dma in ("row", "coalesced", "coalesced_hw"), dma
     if nl.program_ndim() != 0:
         nprog, pid = nl.num_programs(axes=0), nl.program_id(axis=0)
     else:
@@ -182,7 +190,14 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
     inv = 1.0 / scale
     out = nl.ndarray((J, I, HD) if transposed else (I, J, HD), dtype=qkvg.dtype, buffer=nl.shared_hbm)
     dkw = {"dge_mode": nisa.dge_mode.none} if dge == "none" else {}
+    skw = {"dge_mode": nisa.dge_mode.hwdge, "engine": nisa.scalar_engine} if dma == "coalesced_hw" else dkw
     dve, gps = nisa.vector_engine, nisa.gpsimd_engine
+    # dma != "row": the leading full 128-row key tiles / query blocks go as one DMA each way per row (HBM access
+    # pattern [partition = row in tile, tile, 64-column block, column]); a tail tile keeps its own DMA
+    nfk = sum(1 for _, kn, _ in ktiles if kn == PMAX) if dma != "row" else 0
+    nfq = sum(1 for _, qn in qblocks if qn == PMAX) if dma != "row" else 0
+    assert all(ktiles[t][0] == t * PMAX for t in range(nfk)) and all(qblocks[t][0] == t * PMAX for t in range(nfq))
+    ps_in, ps_out = (I * F, I * HD) if transposed else (F, HD)       # HBM partition strides (elements)
 
     def psum(shape, dtype, bank):
         return nl.ndarray(shape, dtype=dtype, buffer=nl.psum, address=(0, bank * BANK))
@@ -332,7 +347,14 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
             """Natural blocks of row r, the gate, the norms and the shift c (written into the q blocks' column 32).
             Returns the row's transposes as deferred jobs (one per key tile: its Q and K blocks)."""
             x = xs[r % 3]
+            if nfk > 1:
+                off = r * F + cb if transposed else r * J * F + cb
+                nisa.dma_copy(dst=x[0:PMAX, 0:nfk, 0:NBLK, 0:D],
+                              src=qkvg.ap(pattern=[[ps_in, PMAX], [PMAX * ps_in, nfk], [D, NBLK], [1, D]], offset=off),
+                              **dkw)
             for jb, (j0, jn, _) in enumerate(ktiles):
+                if jb < nfk and nfk > 1:
+                    continue
                 src = qkvg[j0:j0 + jn, r, cb:cb + 8 * D] if transposed else qkvg[r, j0:j0 + jn, cb:cb + 8 * D]
                 nisa.dma_copy(dst=x[0:jn, jb, 0:NBLK, 0:D], src=src, **dkw)
             g = x[:, :, PART["g"]:PART["g"] + 2, 0:D]
@@ -394,7 +416,9 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
 
         def finish(src, s0, tm, r, qb, h, n):
             """Heads h .. h + n - 1 of row r's query block qb, [O | l] in src[0:qbn, s0:s0 + n, 0:DA] (PSUM): 1 / l and
-            O / l on DVE (lf / tm slots s0 ..), the gate multiply on GpSimd; the output DMAs once the row is done."""
+            O / l on DVE (lf / tm slots s0 ..), the gate multiply on GpSimd (gate_mul="dve": both in one DVE op per
+            head);
+            the output DMAs once the row is done."""
             x = xs[r % 3]
             qbn = qblocks[qb][1]
             if vk:          # l >= 2^-115 already (the virtual key)
@@ -403,18 +427,31 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
                 nisa.tensor_scalar(dst=lf[0:qbn, s0:s0 + n], data=src[0:qbn, s0:s0 + n, D], op0=nl.maximum,
                                    operand0=L_FLOOR, engine=dve)
                 nisa.reciprocal(dst=lf[0:qbn, s0:s0 + n], data=lf[0:qbn, s0:s0 + n])
-            nisa.tensor_tensor(dst=tm[0:qbn, s0:s0 + n, 0:D], data1=src[0:qbn, s0:s0 + n, 0:D],
-                               data2=lf[0:qbn, s0:s0 + n].expand_dim(2).broadcast(2, D), op=nl.multiply,
-                               engine=dve)
-            nisa.tensor_tensor(dst=ob[r % 2][0:qbn, qb, h:h + n, 0:D], data1=tm[0:qbn, s0:s0 + n, 0:D],
-                               data2=x[0:qbn, qb, PART["g"] + h:PART["g"] + h + n, 0:D], op=nl.multiply,
-                               engine=gps)
+            if gate_mul == "dve":       # (O * 1/l) * g per head, O from PSUM, the 1 / l per partition
+                for k in range(n):
+                    nisa.scalar_tensor_tensor(dst=ob[r % 2][0:qbn, qb, h + k, 0:D], data=src[0:qbn, s0 + k, 0:D],
+                                              op0=nl.multiply, operand0=lf[0:qbn, s0 + k:s0 + k + 1],
+                                              op1=nl.multiply, operand1=x[0:qbn, qb, PART["g"] + h + k, 0:D],
+                                              engine=dve)
+            else:
+                nisa.tensor_tensor(dst=tm[0:qbn, s0:s0 + n, 0:D], data1=src[0:qbn, s0:s0 + n, 0:D],
+                                   data2=lf[0:qbn, s0:s0 + n].expand_dim(2).broadcast(2, D), op=nl.multiply,
+                                   engine=dve)
+                nisa.tensor_tensor(dst=ob[r % 2][0:qbn, qb, h:h + n, 0:D], data1=tm[0:qbn, s0:s0 + n, 0:D],
+                                   data2=x[0:qbn, qb, PART["g"] + h:PART["g"] + h + n, 0:D], op=nl.multiply,
+                                   engine=gps)
             done[r] = done.get(r, 0) + n
             if done[r] == 2 * nqb:
+                if nfq > 1:
+                    off = r * HD + ocb if transposed else r * J * HD + ocb
+                    dst = out.ap(pattern=[[ps_out, PMAX], [PMAX * ps_out, nfq], [D, 2], [1, D]], offset=off)
+                    nisa.dma_copy(dst=dst, src=ob[r % 2][0:PMAX, 0:nfq, 0:2, 0:D], **skw)
                 for qbi, (qb0, qbn2) in enumerate(qblocks):
+                    if qbi < nfq and nfq > 1:
+                        continue
                     dst = (out[qb0:qb0 + qbn2, r, ocb:ocb + 2 * D] if transposed
                            else out[r, qb0:qb0 + qbn2, ocb:ocb + 2 * D])
-                    nisa.dma_copy(dst=dst, src=ob[r % 2][0:qbn2, qbi, 0:2, 0:D], **dkw)
+                    nisa.dma_copy(dst=dst, src=ob[r % 2][0:qbn2, qbi, 0:2, 0:D], **skw)
 
         def pv_batch_pt(batch):
             """Up to pv_bufs (row, unit, head, q-block) groups: PV matmuls (one bank each), then per run of groups

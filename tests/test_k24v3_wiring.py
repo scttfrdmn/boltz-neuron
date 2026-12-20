@@ -15,7 +15,8 @@ from boltz_neuron import nki_strict as S  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 H, D = 4, 32
-V3_KNOBS = ("UNIT", "S_BUFS", "PV_BUFS", "TP_BUFS", "T_BUFS", "TP_EVICT", "SQ_ENGINE", "I_CHUNK", "PV")
+V3_KNOBS = ("UNIT", "S_BUFS", "PV_BUFS", "TP_BUFS", "T_BUFS", "TP_EVICT", "SQ_ENGINE", "I_CHUNK", "PV", "GATE_MUL",
+            "DMA")
 ENV = ("BOLTZ_NEURON_K24_IMPL", "BOLTZ_NEURON_K24_V3_BIAS_ADD", "BOLTZ_NEURON_K24_V3_GATE", "BOLTZ_NEURON_K62_MAX_N",
        "BOLTZ_NEURON_K24_I_CHUNK", "NEURON_LOGICAL_NC_CONFIG", "BOLTZ_NEURON_K24_LAYOUT",
        *("BOLTZ_NEURON_K24_V3_" + k for k in V3_KNOBS))
@@ -74,6 +75,15 @@ def test_impl_v3_dispatch(tri):
     for bad in ("v", "pv", "stat", "1"):
         with pytest.raises(ValueError, match="BOLTZ_NEURON_K24_V3_PV"):
             tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_PV=bad)
+    assert K.V3_GATE_MUL == "gps" and tri(BOLTZ_NEURON_K24_V3_GATE_MUL="").V3_GATE_MUL == "gps"
+    assert tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_GATE_MUL=" DVE ").V3_GATE_MUL == "dve"
+    for bad in ("act", "gpsimd"):
+        with pytest.raises(ValueError, match="BOLTZ_NEURON_K24_V3_GATE_MUL"):
+            tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_GATE_MUL=bad)
+    assert K.V3_DMA == "row"
+    assert tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_DMA=" Coalesced ").V3_DMA == "coalesced"
+    with pytest.raises(ValueError, match="BOLTZ_NEURON_K24_V3_DMA"):
+        tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_DMA="hw")
 
 
 def test_unsupported_shapes_fall_back(tri, capsys):
@@ -223,11 +233,12 @@ def test_module_graph_passes_the_tiling_knobs(tri):
     torch.set_grad_enabled(False)
     K = tri(BOLTZ_NEURON_K24_IMPL="v3", BOLTZ_NEURON_K24_V3_UNIT="chunk", BOLTZ_NEURON_K24_V3_S_BUFS="2",
             BOLTZ_NEURON_K24_V3_PV_BUFS="1", BOLTZ_NEURON_K24_V3_T_BUFS="3", BOLTZ_NEURON_K24_V3_TP_EVICT="alt",
-            BOLTZ_NEURON_K24_V3_SQ_ENGINE="dve", BOLTZ_NEURON_K24_V3_I_CHUNK="1024")
+            BOLTZ_NEURON_K24_V3_SQ_ENGINE="dve", BOLTZ_NEURON_K24_V3_I_CHUNK="1024",
+            BOLTZ_NEURON_K24_V3_GATE_MUL="dve", BOLTZ_NEURON_K24_V3_DMA="coalesced_hw")
     emu = R.Emulated()
     K._kernel_v3 = lambda: emu
     want = dict(unit="chunk", s_bufs=2, pv_bufs=1, tp_bufs=1, t_bufs=3, tp_evict="alt", sq_engine="dve",
-                bias_add="head", dge="none", gate_engine="exp")
+                bias_add="head", dge="none", gate_engine="exp", gate_mul="dve", dma="coalesced_hw")
     for i, node in enumerate(B.NODES):
         mod = B.randomize(B.node_class(node)(B.C_Z, B.C_HIDDEN, B.HEADS, inf=B.INF).eval(), 41 + i)
         for n, pad in ((64, 7), (96, 0)):
@@ -254,6 +265,11 @@ def test_bench_knobs_accept_v3():
     assert B.validate({P + "IMPL": "v3", P + "V3_PV": "vstat"}) == ([], [])
     assert any("valid" in e for e in B.validate({P + "IMPL": "v3", P + "V3_PV": "stat"})[0])
     assert any("no effect without K24_IMPL=v3" in w for w in B.validate({P + "V3_PV": "vstat"})[1])
+    assert B.validate({P + "IMPL": "v3", P + "V3_GATE_MUL": "dve"}) == ([], [])
+    assert any("valid" in e for e in B.validate({P + "IMPL": "v3", P + "V3_GATE_MUL": "act"})[0])
+    assert any("no effect without K24_IMPL=v3" in w for w in B.validate({P + "V3_GATE_MUL": "dve"})[1])
+    assert B.validate({P + "IMPL": "v3", P + "V3_DMA": "coalesced_hw"}) == ([], [])
+    assert any("valid" in e for e in B.validate({P + "IMPL": "v3", P + "V3_DMA": "hw"})[0])
     names = [c["name"] for c in B.build_matrix()]
     assert "K24_IMPL=v3" in names and "K24_IMPL=v3+K24_V3_BIAS_ADD=pair" in names
     for knob, val in (("V3_UNIT", "chunk"), ("V3_PV_BUFS", "1"), ("V3_TP_EVICT", "alt"), ("V3_SQ_ENGINE", "dve"),

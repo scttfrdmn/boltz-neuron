@@ -41,6 +41,8 @@ window step 1).
       132 * ci bytes.
   R5  tiling (doc: nc_matmul tile_size / tile_position, as k24v2_kernel._tile uses them): tile_size entries in
       {32, 64, 128}, tile_position a multiple of tile_size, and the stationary partitions within tile_size[0].
+  R7  DMAs (doc: nisa.dma_copy): source and destination element counts must match, and engine= needs
+      dge_mode=hwdge. HBM access patterns (tensor.ap) are resolved to their element sets; out of bounds raises.
   W1  read of unwritten SBUF: a warning, not an error. Kernels may read padding they later ignore.
 lint() codes: L1 = nc_matmul without accumulate=. It is a warning when the destination is allocated outside every
 enclosing loop (R2b), info when allocated inside one (R2c). L2 = R3a, L3 = R3b, L4 = R4 (free-dim offset stride not
@@ -200,6 +202,18 @@ class Tile:
     def permute(self, dims):
         return self.view().permute(dims)
 
+    def ap(self, pattern, offset=0):
+        """nki's explicit access pattern: [[stride, num], ...] over the tile's flat elements (the first pair is the
+        partition dim), offset in elements. HBM tensors only here; an out-of-bounds pattern raises."""
+        if self.buffer != "hbm":
+            raise TypeError("nki_strict: .ap() is supported on HBM tensors only")
+        off = np.asarray(int(offset), np.int64)
+        for st, n in pattern:
+            off = np.add.outer(off, int(st) * np.arange(int(n), dtype=np.int64))
+        if off.size and (int(off.min()) < 0 or int(off.max()) >= int(np.prod(self.shape))):
+            raise StrictError(f"nki_strict: access pattern {pattern} offset {offset} outside {self.name}{self.shape}")
+        return APView(self, np.unravel_index(off, self.shape), off.shape)
+
 
 class View:
     def __init__(self, tile, idx, post=()):
@@ -264,6 +278,30 @@ class View:
                 assert sub.step == 1 or len(sub) <= 1, "nki_strict: strided view slices are not supported"
                 out[d] = slice(sub.start, sub.start + len(sub)) if len(sub) else slice(0, 0)
         return View(self.tile, tuple(out))
+
+
+class APView(View):
+    """Tile.ap(): the element set as a fancy index (shape = the pattern's counts); no further slicing."""
+
+    def __init__(self, tile, idx, shape):
+        super().__init__(tile, idx)
+        self._shape = tuple(shape)
+
+    @property
+    def shape(self):
+        return self._shape
+
+    def partitions(self):
+        return self._shape[0] if self._shape else 1
+
+    def byte_range(self):
+        raise TypeError("nki_strict: byte_range of an HBM access pattern")
+
+    def __getitem__(self, idx):
+        raise TypeError("nki_strict: slicing an access pattern is not supported")
+
+    def _with(self, t):
+        raise TypeError("nki_strict: expand / broadcast / permute of an access pattern is not supported")
 
 
 def _v(x):
@@ -455,6 +493,12 @@ def _make_fake():
             count(op)
             vals = dict(zip(f.params, a))
             vals.update(kw)
+            if op == "dma_copy":
+                d, s_ = _v(vals.get("dst")), _v(vals.get("src"))
+                if d is not None and s_ is not None and math.prod(d.shape) != math.prod(s_.shape):
+                    _T["tr"].flag("R7", f"dma_copy element counts differ: dst {d.shape} src {s_.shape}", op)
+                if "engine" in kw and str(kw.get("dge_mode")) != "dge_mode.hwdge":
+                    _T["tr"].flag("R7", "dma_copy engine= without dge_mode=hwdge", op)
             _read(op, *[vals.get(s) for s in srcs])
             _write(op, *[vals.get(d) for d in dsts])
         return f
