@@ -8,7 +8,19 @@ Phases:
                         one subprocess per (mode, N) with its own NEFF cache, NEFFs counted after it exits
   bench    (trn2)       per-call device time of the same graphs, stock vs NKI, and the error of the trimul pair
                         (tri_mul_out + tri_mul_in as the trunk runs it: prologue, bmm, _tm_mid, bmm, _tm_epilogue_res)
-                        against a CPU fp32 reference, with Boltz-2 trunk weights of one layer if the checkpoint is found
+                        against a CPU fp32 reference, with Boltz-2 trunk weights of one layer if the checkpoint is found;
+                        with a transition mode also the error of the pair transition graph (noseq)
+  acc      (no device)  SP-TRANSITION: the pair transition kernel in nki.simulate (through the installed
+                        _noseq_transition) vs CPU fp32, next to the stock bf16 function vs CPU fp32; same weights
+SP-TRANSITION (BOLTZ_NEURON_TRANSITION_NKI, boltz_neuron/sp_transition_nki.py): modes transition / transition_stock
+install the pair transition kernel (hidden fused / stock) instead of the trimul kernels; graphs noseq
+(_noseq_transition) and tailpro (_tail_plus_pro, whose layer tail then runs the kernel) are the two call sites:
+  python scripts/trimul_nki_bench.py --phase kernels --n 416 960 --kernels transition
+  python scripts/trimul_nki_bench.py --phase graphs --n 416 960 --modes stock transition --graphs noseq tailpro
+  python scripts/trimul_nki_bench.py --phase acc --n 64 416 960 --modes transition transition_stock
+  python scripts/trimul_nki_bench.py --phase bench --n 416 960 --modes stock transition --graphs noseq tailpro
+Without the checkpoint the weights are random at Boltz's init scale (PairformerLayer init + 0.05 N(0, 1); fc3, which
+Boltz zero-initialises, then has std 0.05 ~ 1 / sqrt(512)).
 
   python scripts/trimul_nki_bench.py --phase kernels --n 416 960
   python scripts/trimul_nki_bench.py --phase graphs --n 416 960
@@ -37,8 +49,10 @@ if REPO not in sys.path:
     sys.path.insert(0, REPO)
 PREFIX = "TRIMULNKI "
 C = 128
-GRAPHS = ("pro", "mid", "epires", "epi", "tailpro")
-MODES = ("stock", "nki", "nki_fused")
+GRAPHS = ("pro", "mid", "epires", "epi", "tailpro", "noseq")
+MODES = ("stock", "nki", "nki_fused", "transition", "transition_stock")
+TRANSITION_MODES = {"transition": "fused", "transition_stock": "stock"}   # BOLTZ_NEURON_TRANSITION_NKI hidden mode
+KERNEL_SETS = ("trimul", "transition")
 CKPT = os.path.expanduser("~/.boltz/boltz2_conf.ckpt")
 
 
@@ -79,14 +93,21 @@ def phase_kernels(a):
     for n in a.n:
         NN = n * n
         rnd = lambda *s: np.random.randn(*s).astype(bf)
-        pro = (rnd(C), rnd(C), rnd(2 * C, C), rnd(2 * C, C))
-        epi = (rnd(C), rnd(C), rnd(C, C), rnd(C, C))
-        mask = np.ones(NN, dtype=bf)
-        cases = {
-            "trimul_prologue": (K.trimul_prologue, (rnd(NN, C), mask, *pro), {}),
-            "trimul_epilogue(res)": (K.trimul_epilogue, (rnd(C, NN), rnd(NN, C), *epi), {"res": rnd(NN, C)}),
-            "trimul_mid": (K.trimul_mid, (rnd(C, NN), rnd(NN, C), *epi, rnd(NN, C), mask, *pro), {}),
-        }
+        cases = {}
+        if "trimul" in a.kernels:
+            pro = (rnd(C), rnd(C), rnd(2 * C, C), rnd(2 * C, C))
+            epi = (rnd(C), rnd(C), rnd(C, C), rnd(C, C))
+            mask = np.ones(NN, dtype=bf)
+            cases.update({
+                "trimul_prologue": (K.trimul_prologue, (rnd(NN, C), mask, *pro), {}),
+                "trimul_epilogue(res)": (K.trimul_epilogue, (rnd(C, NN), rnd(NN, C), *epi), {"res": rnd(NN, C)}),
+                "trimul_mid": (K.trimul_mid, (rnd(C, NN), rnd(NN, C), *epi, rnd(NN, C), mask, *pro), {}),
+            })
+        if "transition" in a.kernels:
+            from boltz_neuron import transition_nki_kernel as TK
+            targs = TK.compile_args(n)
+            cases["pair_transition"] = (TK.pair_transition, targs, {})
+            cases["pair_transition(hidden=stock)"] = (TK.pair_transition, targs, {"hidden": "stock"})
         for name, (k, args, kw) in cases.items():
             row = {"phase": "kernels", "kernel": name, "N": n}
             with tempfile.TemporaryDirectory(prefix="trimul_nki_", dir=a.workdir) as d:
@@ -152,13 +173,50 @@ def _graph_calls(P, torch, n, dev, lay, z, pm, tok, s):
     o = (torch.randn(C, n, n, generator=g) * 4).to(torch.bfloat16).to(dev)     # made on the CPU: no eager device ops
     xn = torch.randn(1, n, n, C, generator=g).to(torch.bfloat16).to(dev)       # (compile-only mode has no runtime)
     fp, fm, fe, fer, ftp = c(P._tm_prologue), c(P._tm_mid), c(P._tm_epilogue), c(P._tm_epilogue_res), c(P._tail_plus_pro)
+    fns = c(P._noseq_transition)
+    tw = _tr_w(lay)
     return {
         "pro": lambda: fp(z, pm, *po),
         "mid": lambda: fm(o, xn, *eo, z, pm, *pi),
         "epires": lambda: fer(o, xn, *ei, z),
         "epi": lambda: fe(o, xn, *ei),
         "tailpro": lambda: ftp(s, z, tok, pm, lay, po),
+        "noseq": lambda: fns(z, *tw),
     }, {"pro": fp, "mid": fm, "epires": fer}
+
+
+def _tr_w(lay):
+    """The pair transition's weights (LayerNorm w / b, fc1, fc2, fc3), as patches._noseq_transition takes them."""
+    t = lay.transition_z
+    return t.norm.weight, t.norm.bias, t.fc1.weight, t.fc2.weight, t.fc3.weight
+
+
+def transition_errors(P, torch, out, z32, lay32, stock_bf16=None):
+    """rel-L2 of a pair transition output (z + T(z), [1, N, N, C]) against the CPU fp32 function of the bf16-rounded
+    input and the fp32 weights: of the output and of the update out - z (the transition's own error; the output's is
+    dominated by the residual's bf16 rounding). stock_bf16: the CPU bf16 stock output, reported the same way."""
+    f32 = torch.float32
+    zb = z32.to(torch.bfloat16).to(f32)
+    with torch.no_grad():
+        ref = _stock_noseq(P)(zb, *(t.to(f32) for t in _tr_w(lay32))).to(f32)
+
+    def err(o):
+        o = o.cpu().to(f32)
+        return (float((o - ref).norm() / ref.norm()), float(((o - zb) - (ref - zb)).norm() / (ref - zb).norm()),
+                float((o - ref).abs().max()))
+
+    r = dict(zip(("out_rel_l2", "update_rel_l2", "out_max_abs"), err(out)))
+    if stock_bf16 is not None:
+        r.update(zip(("stock_out_rel_l2", "stock_update_rel_l2", "stock_out_max_abs"), err(stock_bf16)))
+        r["ratio_out"] = r["out_rel_l2"] / r["stock_out_rel_l2"]
+        r["ratio_update"] = r["update_rel_l2"] / r["stock_update_rel_l2"]
+    return r
+
+
+def _stock_noseq(P):
+    """The stock _noseq_transition (the one BOLTZ_NEURON_TRANSITION_NKI replaced, if installed)."""
+    orig = getattr(P, "_sp_transition_nki_orig", None)
+    return orig["_noseq_transition"] if orig else P._noseq_transition
 
 
 def _sync(torch):
@@ -177,7 +235,10 @@ def worker(a):
     import boltz_neuron.patches as P0
     P = sys.modules.get("patches", P0)          # the copy the preamble applied (top-level `patches`), if any
     from boltz_neuron import sp_trimul_nki as T
-    if a.mode != "stock":
+    from boltz_neuron import sp_transition_nki as TR
+    if a.mode in TRANSITION_MODES:
+        TR.install(hidden=TRANSITION_MODES[a.mode])
+    elif a.mode != "stock":
         T.install(mid="fused" if a.mode == "nki_fused" else "split", tail=a.tail)
     dev = torch.device(a.device)
     sync = _sync(torch) if a.phase == "bench" and a.device != "cpu" else (lambda: None)
@@ -211,7 +272,19 @@ def worker(a):
                 except Exception as e:
                     row["error"] = f"{type(e).__name__}: {e}"[:2000]
                 emit(row, a.out)
-            if a.phase == "bench":
+            if a.phase == "bench" and "noseq" in a.graphs:
+                row = {"phase": "bench", "mode": a.mode, "graph": "transition_error", "N": n, "pad": a.pad,
+                       "weights": wsrc}
+                try:
+                    out = calls["noseq"]()
+                    zc = z.cpu()
+                    with torch.no_grad():
+                        sb = _stock_noseq(P)(zc, *(t.cpu() for t in _tr_w(lay)))     # CPU bf16 stock
+                    row.update(transition_errors(P, torch, out, z32, lay32, stock_bf16=sb))
+                except Exception as e:
+                    row["error"] = f"{type(e).__name__}: {e}"[:2000]
+                emit(row, a.out)
+            if a.phase == "bench" and a.mode not in TRANSITION_MODES:
                 row = {"phase": "bench", "mode": a.mode, "graph": "pair_chain_error", "N": n, "pad": a.pad,
                        "weights": wsrc}
                 try:
@@ -226,8 +299,65 @@ def worker(a):
                 except Exception as e:
                     row["error"] = f"{type(e).__name__}: {e}"[:2000]
                 emit(row, a.out)
-    if a.mode != "stock":
+    if a.mode in TRANSITION_MODES:
+        TR.uninstall()
+    elif a.mode != "stock":
         T.uninstall()
+
+
+def phase_acc(a):
+    """SP-TRANSITION accuracy without a device: the kernel in nki.simulate through the installed _noseq_transition
+    (CPU tensors take the kernel path), vs the CPU fp32 function, next to the CPU bf16 stock function."""
+    import torch
+    import nki
+    import boltz_neuron.patches as P
+    from boltz_neuron import sp_transition_nki as TR
+    from boltz_neuron import transition_nki_kernel as TK
+    from boltz_neuron.nki_strict import SimStrict
+
+    lay32, wsrc = _weights(torch, a.layer, a.seed)
+    tw = tuple(t.detach().to(torch.bfloat16) for t in _tr_w(lay32))
+    for mode in a.modes:
+        if mode not in TRANSITION_MODES:
+            continue
+        for n in a.n:
+            row = {"phase": "acc", "mode": mode, "graph": "transition", "N": n, "weights": wsrc, "device": "sim",
+                   "strict": a.strict}
+            st = SimStrict(TK.__file__) if a.strict else None
+            sim = nki.simulate(TK.pair_transition)
+
+            def kern(*args, **kw):
+                if st is None:
+                    return sim(*args, **kw)
+                with st:
+                    return sim(*args, **kw)
+
+            TR.uninstall()
+            TR._DEVICE_TYPES = ("cpu",)
+            TR.install(kernels={TR.KERNEL: lambda *t, **kw: torch.as_tensor(kern(*t, **kw))},
+                       hidden=TRANSITION_MODES[mode])
+            try:
+                z32 = _inputs(torch, n, a.pad, a.seed, torch.device("cpu"))[0]
+                z = z32.to(torch.bfloat16)
+                t = time.time()
+                with torch.no_grad():
+                    out = P._noseq_transition(z, *tw)
+                    row["sim_s"] = round(time.time() - t, 1)
+                    sb = _stock_noseq(P)(z, *tw)
+                row.update(transition_errors(P, torch, out, z32, lay32, stock_bf16=sb))
+                d = out.to(torch.float32) - sb.to(torch.float32)
+                row.update(vs_stock_rel_l2=float(d.norm() / sb.to(torch.float32).norm()),
+                           vs_stock_mismatched=float((d != 0).to(torch.float32).mean()),
+                           ok=bool(row["ratio_out"] <= 1.1 and row["ratio_update"] <= 1.1))
+                if st is not None:
+                    row["strict_errors"] = {f"{k[0]} {k[1]} L{k[2]}: {k[3]}": v for k, v in st.errors().items()}
+                    row["ok"] = row["ok"] and not row["strict_errors"]
+            except Exception as e:
+                row["error"] = f"{type(e).__name__}: {e}"[:2000]
+            finally:
+                TR.uninstall()
+                TR._DEVICE_TYPES = ("neuron",)
+            emit(row, a.out)
 
 
 def ref_chain(P, torch, z32, pm32, lay32):
@@ -257,6 +387,7 @@ def phase_spawn(a):
                 env.setdefault(k, v)
         env.pop("BOLTZ_NEURON_TRIMUL_NKI", None)          # the worker installs the feature itself (--mode, --tail)
         env.pop("BOLTZ_NEURON_TRIMUL_NKI_TAIL", None)
+        env.pop("BOLTZ_NEURON_TRANSITION_NKI", None)
         cmd = [sys.executable, os.path.abspath(__file__), "--worker", "--phase", a.phase, "--mode", mode,
                "--n", *map(str, ns), "--graphs", *a.graphs, "--pad", str(a.pad), "--layer", str(a.layer),
                "--reps", str(a.reps), "--warmup", str(a.warmup), "--seed", str(a.seed), "--tail", a.tail]
@@ -277,12 +408,15 @@ def phase_spawn(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--phase", choices=("kernels", "graphs", "bench"), required=True)
+    ap.add_argument("--phase", choices=("kernels", "graphs", "bench", "acc"), required=True)
+    ap.add_argument("--kernels", nargs="+", default=["trimul"], choices=KERNEL_SETS, help="kernels phase: which")
+    ap.add_argument("--strict", action="store_true", help="acc phase: run the simulator under nki_strict.SimStrict")
     ap.add_argument("--n", type=int, nargs="+", default=[416, 960])
     ap.add_argument("--graphs", nargs="+", default=list(GRAPHS), choices=GRAPHS)
     ap.add_argument("--modes", nargs="+", default=["stock", "nki"], choices=MODES,
                     help="nki: _tm_mid as epilogue(res) + prologue kernels (BOLTZ_NEURON_TRIMUL_NKI=1); "
-                         "nki_fused: as the one-kernel trimul_mid (=fused)")
+                         "nki_fused: as the one-kernel trimul_mid (=fused); transition / transition_stock: the pair "
+                         "transition kernel (BOLTZ_NEURON_TRANSITION_NKI=1 / =stock)")
     ap.add_argument("--pad", type=int, default=11, help="masked (padding) tokens at the end, as a padded target")
     ap.add_argument("--layer", type=int, default=0, help="trunk layer whose weights are used (checkpoint)")
     ap.add_argument("--reps", type=int, default=20)
@@ -305,6 +439,8 @@ def main():
         return worker(a)
     if a.phase == "kernels":
         return phase_kernels(a)
+    if a.phase == "acc":
+        return phase_acc(a)
     return phase_spawn(a)
 
 
