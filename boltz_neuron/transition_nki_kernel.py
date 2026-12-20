@@ -141,11 +141,13 @@ def _load_weights(w1, w2, w3, ln_w, ln_b, dkw):
 
 @nki.jit
 def pair_transition(z, ln_w, ln_b, w1, w2, w3, residual=True, hidden="fused", rsqrt_engine="gps", xhat_engine="act",
-                    ob_engine="dve", lookahead=True, dge="none"):
+                    ob_engine="dve", lookahead=(0, 2), dge="none"):
     """z + Transition(z) (residual=True) or Transition(z), z [NN, 128] bf16 pairs; see the module docstring.
     hidden: "fused" | "stock" (bf16 rounding of h1 / h2 before silu / product). rsqrt_engine: "gps" | "act".
-    xhat_engine / ob_engine: "act" | "dve" (LayerNorm normalise, out^T evacuation). lookahead: issue the next chunk's
-    load and LayerNorm before this chunk's hidden loop (program order; the engines run their queues in order).
+    xhat_engine / ob_engine: "act" | "dve" (LayerNorm normalise, out^T evacuation). lookahead (program order; each
+    engine runs its queue in order): (fa, ta) = issue the next chunk's load + LayerNorm after hidden block fa's gate
+    and its x^T transposes after block ta's fc3 (-1: before this chunk's hidden loop); True = (-1, -1); False / None =
+    no lookahead (each chunk's front end at its start).
     dge: "none" = DMA descriptors prebuilt (as k24v3), "auto" = the compiler's choice."""
     NN, Cz = z.shape
     H = w1.shape[0]
@@ -251,20 +253,41 @@ def pair_transition(z, ln_w, ln_b, w1, w2, w3, residual=True, hidden="fused", rs
                 nisa.tensor_copy(dst=res[0:P, r:r + m, 0:C], src=tq[0:P, 0:m, 0:C], engine=dve)
         nisa.dma_copy(dst=_pm_view(out, p0, ns), src=res[0:P, 0:ns, 0:C], **dkw)
 
-    nxt = front(*chunks[0]) if chunks and lookahead else None
+    if lookahead is True:
+        lookahead = (-1, -1)
+    elif lookahead is False:
+        lookahead = None
+    if lookahead is not None:
+        fa, ta = lookahead
+        assert -1 <= fa <= ta < NH, lookahead
+    cur = None
+    if chunks and lookahead is not None:
+        zt0, xh0 = front(*chunks[0])
+        cur = (zt0, to_channel_major(xh0, chunks[0][1] // P))
     for ci, (p0, f) in enumerate(chunks):
         ns = f // P
-        zt, xh = nxt if lookahead else front(p0, f)
-        xt = to_channel_major(xh, ns)
-        if lookahead and ci + 1 < len(chunks):
-            nxt = front(*chunks[ci + 1])
+        if lookahead is None:
+            zt, xh = front(p0, f)
+            xt = to_channel_major(xh, ns)
+        else:
+            zt, xt = cur
+        more = lookahead is not None and ci + 1 < len(chunks)
+        nf = chunks[ci + 1] if more else None
+        if more and fa == -1:
+            nz, nxh = front(*nf)
+        if more and ta == -1:
+            cur = (nz, to_channel_major(nxh, nf[1] // P))
         ot = _psum((C, NS, P), nl.float32, BANKS["O"][ci % 2])             # out^T [o, s, q]
         hh = hidden_pair(xt, ns, 0)
         for k in range(NH):
             hn = hidden_pair(xt, ns, k + 1) if k + 1 < NH else None
             u = glu(hh, ns)
+            if more and fa == k:
+                nz, nxh = front(*nf)
             nisa.nc_matmul(dst=ot[0:C, 0:ns, 0:P], stationary=w3t[0:P, k, 0:C], moving=u[0:P, 0:ns, 0:P],
                            accumulate=(k > 0))
+            if more and ta == k:
+                cur = (nz, to_channel_major(nxh, nf[1] // P))
             hh = hn
         back(ot, zt, p0, ns)
     return out

@@ -210,13 +210,16 @@ def analyze(d, nc="nc00", top=6):
     sim = json.load(open(pj[0]))
     ev = sim["engine_events"]
     makespan = max(e["start_ts"] + e["duration_ns"] for lst in ev.values() for e in lst)
-    est = None
+    est, spill = None, None
     log = os.path.join(d, "log-neuron-cc.txt")
     if os.path.exists(log):
         for line in open(log, errors="replace"):
             m = re.search(rf"\({nc}/sg00\) \[PerfSimPass\]: perf_sim_at_end: Estimated latency \(ns\).*: (\d+)", line)
             if m:
                 est = int(m.group(1))
+            m = re.search(rf"Peak internal HBM memory usage of {nc}/sg00: (\d+)B \(including (\d+)B anticipated spills", line)
+            if m:
+                spill = {"internal_hbm_bytes": int(m.group(1)), "sb_spill_bytes": int(m.group(2))}
     src_cache = {}
 
     def src(loc):
@@ -271,13 +274,17 @@ def analyze(d, nc="nc00", top=6):
         p = os.path.join(d, nc, "sg00", name)
         if os.path.exists(p):
             res[name] = open(p).read()
+    m = re.search(r"ACT_TABLE_LOAD\s*│\s*(\d+)", res.get("instruction_stats.txt", ""))
+    res["act_table_loads"] = int(m.group(1)) if m else 0
+    res["spill"] = spill
     return res
 
 
 def report(res):
     m = res.get("meta", {})
     print(f"== {res['dir']} ({res['nc']})  J={m.get('J')} B={m.get('B')} D={m.get('D')} env={m.get('env')}")
-    print(f"   perf_sim makespan {res['makespan_ns'] / 1e3:.1f} us (log perf_sim_at_end {res['perf_sim_at_end_ns']})")
+    print(f"   perf_sim makespan {res['makespan_ns'] / 1e3:.1f} us (log perf_sim_at_end {res['perf_sim_at_end_ns']}); "
+          f"ACT_TABLE_LOAD {res.get('act_table_loads')}; spill {res.get('spill')}")
     print(f"   {'eng':5s} {'instr':>7s} {'sum_us':>9s} {'occ_us':>9s} {'occ%':>6s} {'out_Melem':>10s}  notes")
     for name, r in res["engines"].items():
         note = ""
