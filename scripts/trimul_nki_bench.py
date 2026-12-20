@@ -28,6 +28,11 @@ Boltz zero-initialises, then has std 0.05 ~ 1 / sqrt(512)).
   python scripts/trimul_nki_bench.py --phase bench --n 960 --modes nki_fused --tail nki --graphs tailpro --out ...
                                       # the NKI prologue inside _tail_plus_pro too (BOLTZ_NEURON_TRIMUL_NKI_TAIL=nki)
 The XLAYER trunk runs one tailpro + one mid + one epires per layer: their sum is the glue per layer.
+--rstd gps: the NKI modes' kernels with the LayerNorm rsqrt on GpSimd (BOLTZ_NEURON_TRIMUL_NKI_RSTD=gps in the model;
+the bench never reads that variable). --no-chain: bench without the pair-chain error, so only the --graphs graphs
+compile and run (a device profile then holds just those NEFFs):
+  NEURON_RT_INSPECT_ENABLE=1 NEURON_RT_INSPECT_DEVICE_PROFILE=session NEURON_RT_INSPECT_OUTPUT_DIR=prof/mid960 \
+    python scripts/trimul_nki_bench.py --phase bench --n 960 --modes nki_fused --graphs mid --reps 1 --warmup 0 --no-chain
   python scripts/trimul_nki_bench.py --phase bench --n 64 --device cpu --no-preamble --graphs pro mid epires
                                       # off device: the error plumbing (CPU bf16 stock chain vs fp32: ~5e-3)
 Environment as the port's trn2 runs: NEURON_PLATFORM_TARGET_OVERRIDE=trn2 NEURON_LOGICAL_NC_CONFIG=2 (off device also
@@ -241,7 +246,7 @@ def worker(a):
     if a.mode in TRANSITION_MODES:
         TR.install(hidden=TRANSITION_MODES[a.mode])
     elif a.mode != "stock":
-        T.install(mid="fused" if a.mode == "nki_fused" else "split", tail=a.tail)
+        T.install(mid="fused" if a.mode == "nki_fused" else "split", tail=a.tail, rstd=a.rstd)
     dev = torch.device(a.device)
     sync = _sync(torch) if a.phase == "bench" and a.device != "cpu" else (lambda: None)
     lay32, wsrc = _weights(torch, a.layer, a.seed)
@@ -253,7 +258,8 @@ def worker(a):
             calls, chain_fns = _graph_calls(P, torch, n, dev, lay, z, pm, tok, s)
             for name in a.graphs:
                 row = {"phase": a.phase, "mode": a.mode, "graph": name, "N": n, "pad": a.pad, "weights": wsrc,
-                       "tail": a.tail if a.mode in ("nki", "nki_fused") else None}
+                       "tail": a.tail if a.mode in ("nki", "nki_fused") else None,
+                       "rstd": a.rstd if a.mode in ("nki", "nki_fused") else None}
                 try:
                     t = time.perf_counter()
                     calls[name]()
@@ -286,7 +292,7 @@ def worker(a):
                 except Exception as e:
                     row["error"] = f"{type(e).__name__}: {e}"[:2000]
                 emit(row, a.out)
-            if a.phase == "bench" and a.mode not in TRANSITION_MODES:
+            if a.phase == "bench" and a.mode not in TRANSITION_MODES and not a.no_chain:
                 row = {"phase": "bench", "mode": a.mode, "graph": "pair_chain_error", "N": n, "pad": a.pad,
                        "weights": wsrc}
                 try:
@@ -390,11 +396,15 @@ def phase_spawn(a):
         env.pop("BOLTZ_NEURON_TRIMUL_NKI", None)          # the worker installs the feature itself (--mode, --tail)
         env.pop("BOLTZ_NEURON_TRIMUL_NKI_TAIL", None)
         env.pop("BOLTZ_NEURON_TRANSITION_NKI", None)
+        env.pop("BOLTZ_NEURON_TRIMUL_NKI_RSTD", None)   # never read here: --rstd says it (the worker installs the kernels)
         cmd = [sys.executable, os.path.abspath(__file__), "--worker", "--phase", a.phase, "--mode", mode,
                "--n", *map(str, ns), "--graphs", *a.graphs, "--pad", str(a.pad), "--layer", str(a.layer),
-               "--reps", str(a.reps), "--warmup", str(a.warmup), "--seed", str(a.seed), "--tail", a.tail]
+               "--reps", str(a.reps), "--warmup", str(a.warmup), "--seed", str(a.seed), "--tail", a.tail,
+               "--rstd", a.rstd]
         if a.no_preamble:
             cmd.append("--no-preamble")
+        if a.no_chain:
+            cmd.append("--no-chain")
         cmd += ["--device", a.device]
         t = time.time()
         p = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=a.timeout)
@@ -426,6 +436,13 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tail", choices=("stock", "nki"), default="stock",
                     help="NKI modes: the prologue inside _tail_plus_pro (BOLTZ_NEURON_TRIMUL_NKI_TAIL)")
+    ap.add_argument("--rstd", choices=("act", "gps"), default="act",
+                    help="NKI modes: the kernels' LayerNorm 1 / sqrt (BOLTZ_NEURON_TRIMUL_NKI_RSTD; the env var itself "
+                         "is not read here, the worker installs the kernels)")
+    ap.add_argument("--no-chain", action="store_true",
+                    help="bench: skip the trimul pair-chain error (stock / NKI modes), which compiles and runs the pro, "
+                         "mid and epires graphs and two eager bmm whatever --graphs says; then a run (e.g. a device "
+                         "profile) executes only the --graphs graphs")
     ap.add_argument("--timeout", type=int, default=7200)
     ap.add_argument("--workdir", default=None, help="parent of the NEFF caches / kernel artifacts (default: TMPDIR)")
     ap.add_argument("--out", default=None, help="append the JSON lines here")
