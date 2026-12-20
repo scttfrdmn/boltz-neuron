@@ -90,6 +90,8 @@ def phase_kernels(a):
     from boltz_neuron import trimul_nki_kernels as K
 
     bf = ml_dtypes.bfloat16
+    if a.workdir:
+        os.makedirs(a.workdir, exist_ok=True)
     for n in a.n:
         NN = n * n
         rnd = lambda *s: np.random.randn(*s).astype(bf)
