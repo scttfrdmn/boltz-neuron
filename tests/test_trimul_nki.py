@@ -391,3 +391,37 @@ def test_install_patches_every_loaded_copy_and_drops_compiled_graphs(clean, monk
                    for s in T._SLOTS + ("_tail_plus_pro",))
     finally:
         sys.modules.pop("patches", None)
+
+
+@pytest.mark.parametrize("env,rstd", ((None, "act"), ("act", "act"), ("GPS", "gps")))
+def test_rstd_env_reaches_every_kernel(env, rstd, clean, monkeypatch):
+    """BOLTZ_NEURON_TRIMUL_NKI_RSTD: "act" (default) calls the kernels exactly as before (no rstd kwarg); "gps"
+    passes rstd="gps" to all three."""
+    seen = {}
+
+    def kernels(lnc):
+        def k(name):
+            def f(*a, **kw):
+                seen[name] = kw.get("rstd")
+                return None
+            return f
+        return {n: k(n) for n in ("trimul_prologue", "trimul_epilogue", "trimul_mid")}
+
+    monkeypatch.setattr(T, "_nki_kernels", kernels)
+    monkeypatch.setenv(FLAG, "1")
+    if env is None:
+        monkeypatch.delenv("BOLTZ_NEURON_TRIMUL_NKI_RSTD", raising=False)
+    else:
+        monkeypatch.setenv("BOLTZ_NEURON_TRIMUL_NKI_RSTD", env)
+    installed = {"patches": []}
+    sp_tuning.apply(installed, "sampler-inner")
+    assert f"LayerNorm rstd {rstd};" in installed["patches"][0]
+    for name in ("trimul_prologue", "trimul_epilogue", "trimul_mid"):
+        T.KERNELS[name]()
+    assert seen == {n: (None if rstd == "act" else rstd) for n in ("trimul_prologue", "trimul_epilogue", "trimul_mid")}
+    T.uninstall()
+
+
+def test_rstd_mode_invalid(clean):
+    with pytest.raises(ValueError, match="rstd"):
+        T.install(kernels=emulated_kernels(dict(clean), {}), rstd="dve")
