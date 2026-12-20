@@ -123,7 +123,8 @@ def test_device_gate_is_accuracy_only():
                                 {"unit": "chunk", "s_bufs": 2, "pv_bufs": 1, "t_bufs": 1, "tp_evict": "act"},
                                 {"unit": "chunk", "pv_bufs": 3}, {"offset": 3.0}, {"bias_add": "pair"},
                                 {"bias_add": "pair", "unit": "chunk", "s_bufs": 2}, {"sq_engine": "dve"},
-                                {"sq_engine": "gps"}, {"gate_engine": "gps"}, {"gate_engine": "act"}], ids=str)
+                                {"sq_engine": "gps"}, {"gate_engine": "gps"}, {"gate_engine": "act"},
+                                {"gate_engine": "exp_act"}], ids=str)
 def test_kernel_knobs(kw):
     """Performance knobs do not change the numerics (J = 672: two score banks and a 32-row tail tile)."""
     import k24v3_sim as KS
