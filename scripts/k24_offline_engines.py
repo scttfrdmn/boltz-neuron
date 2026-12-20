@@ -13,6 +13,8 @@ per-engine timeline. Runs on any x86 host with the Neuron SDK (compile-only trn2
     python scripts/k24_offline_engines.py table /tmp/k24off/*/
     # K-24 v2 kernel (boltz_neuron/k24v2_kernel.py), same call shape (batch = H x rows, LNC=2)
     python scripts/k24_offline_engines.py compile --impl v2 --j 960 --out /tmp/k24off/j960_v2
+    # SP-TRANSITION pair transition kernel over N*N pairs (one LNC=2 call; --t-kw: kernel kwargs as JSON)
+    python scripts/k24_offline_engines.py compile --impl transition --j 416 --out /tmp/k24off/tr416
     # on trn2: run the same NEFF with the profiler, then put the device engine fields next to the model
     neuron-explorer capture -n /tmp/k24off/j960/kernel.neff -s /tmp/k24off/j960/dev.ntff --num-exec 3
     neuron-explorer view -n /tmp/k24off/j960/kernel.neff -s /tmp/k24off/j960/dev.ntff \
@@ -88,6 +90,13 @@ def compile_kernel(a):
                 np.zeros((H, J, J), bf))
         kw = dict(scale=1.0 / math.sqrt(D), dge=a.dge, **json.loads(a.v2_kw))
         fn = k24v2_attention
+    elif a.impl == "transition":
+        # SP-TRANSITION pair transition (boltz_neuron/transition_nki_kernel.py): z [N*N, 128] bf16 + LayerNorm /
+        # fc1 / fc2 / fc3 weights, one LNC=2 call over all N*N pairs (--j = N)
+        from boltz_neuron.transition_nki_kernel import compile_args, pair_transition
+        args = compile_args(J)
+        kw = json.loads(a.t_kw)
+        fn = pair_transition
     else:
         from boltz_neuron.k24nkilib.core.attention.attention_cte import attention_cte
         args = (np.zeros((B, J, D), bf), np.zeros((B, D, J), bf), np.zeros((B, J, D), bf))
@@ -104,6 +113,7 @@ def compile_kernel(a):
                         output_arg_names=[s.name for s in nir.descriptor.output_specs])
     meta = {"impl": a.impl, "v2_kw": json.loads(a.v2_kw) if a.impl == "v2" else None,
             "v3_kw": json.loads(a.v3_kw) if a.impl == "v3" else None, "node": a.node, "rows": a.rows,
+            "t_kw": json.loads(a.t_kw) if a.impl == "transition" else None,
             "J": J, "B": B, "D": D, "H": H, "lnc": a.lnc, "dge": a.dge, "pt": a.pt if a.impl != "v2" else "-",
             "tp_out": a.tp_out,
             "mac_count_nki": nir.mac_count, "scheduling": nir.scheduling, "allocation": nir.allocation,
@@ -315,6 +325,8 @@ def table(results):
             knobs = f"v3 {m.get('node')}" + "".join(f",{k}={v}" for k, v in (m.get("v3_kw") or {}).items()) + ";"
         elif m.get("impl") == "k62v3":
             knobs = "k62v3;"
+        elif m.get("impl") == "transition":
+            knobs = "tr" + "".join(f",{k}={v}" for k, v in (m.get("t_kw") or {}).items()) + ";"
         knobs += ",".join(f"{k[len('BOLTZ_NEURON_K24_'):]}={v}" for k, v in sorted(m.get("env", {}).items())
                          if k not in ("BOLTZ_NEURON_K24_DGE", "BOLTZ_NEURON_K24_PT")) + (",TPOUT" if m.get("tp_out")
                                                                                           else "")
@@ -390,11 +402,13 @@ def main(argv=None):
     c.add_argument("--dge", default=os.environ.get("BOLTZ_NEURON_K24_DGE", "none"))
     c.add_argument("--pt", default=os.environ.get("BOLTZ_NEURON_K24_PT", "dma"))
     c.add_argument("--tp-out", action="store_true")
-    c.add_argument("--impl", choices=("cte", "v2", "v3", "k62v3"), default="cte",
+    c.add_argument("--impl", choices=("cte", "v2", "v3", "k62v3", "transition"), default="cte",
                    help="cte: vendored attention_cte (current K-24); v2: boltz_neuron/k24v2_kernel.py (K-24 v2); "
-                        "v3: boltz_neuron/k24v3_kernel.py (K-24 v3, --node); k62v3: K-62 tri_attn_shift core")
+                        "v3: boltz_neuron/k24v3_kernel.py (K-24 v3, --node); k62v3: K-62 tri_attn_shift core; "
+                        "transition: boltz_neuron/transition_nki_kernel.py over N*N pairs (--j = N, --t-kw)")
     c.add_argument("--v2-kw", default="{}", help="v2 kernel kwargs as JSON, e.g. '{\"group\": 2, \"lag\": 2}'")
     c.add_argument("--v3-kw", default="{}", help="v3 kernel kwargs as JSON, e.g. '{\"unit\": \"chunk\"}'")
+    c.add_argument("--t-kw", default="{}", help="transition kernel kwargs as JSON, e.g. '{\"hidden\": \"stock\"}'")
     c.add_argument("--node", choices=("start", "end"), default="start", help="v3: starting / ending node layout")
     c.add_argument("--postsched-trace", action="store_true", help="also --dump-postsched-trace (ps_trace.*.json)")
     c.add_argument("--out", required=True)

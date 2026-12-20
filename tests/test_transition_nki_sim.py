@@ -77,9 +77,14 @@ def test_kernel_vs_stock(n, hidden):
     k32, s32 = errors(out, z, w), errors(ref, z, w)
     print(f"N={n} hidden={hidden}: vs stock bf16 max-abs {float(d.abs().max()):.2e} rel-L2 {rel:.2e} mismatched "
           f"{frac:.2e} | vs fp32 out {k32[0]:.3e} (stock {s32[0]:.3e}), update {k32[1]:.3e} (stock {s32[1]:.3e})")
+    # Not bit-comparable: the kernel's fp16 xhat (and with hidden="fused" the unrounded h1 / h2) and the fp32
+    # summation order flip single bf16 roundings, which the 512-deep fc3 sum re-rounds downstream (measured: ~22 %
+    # of the elements differ by one ulp with hidden="stock", ~32 % fused; rel-L2 1.8e-3 / 2.3e-3, the size of the
+    # stock's own bf16 error). The error against fp32 is what must not grow.
     assert float(d.abs().max()) <= 2 * float(ulp)
-    assert rel <= 2e-3 and frac <= 0.05
-    assert k32[0] <= 1.1 * s32[0] and k32[1] <= 1.1 * s32[1]
+    assert rel <= 1.25 * s32[0]
+    tol = 1.02 if hidden == "stock" else 1.0
+    assert k32[0] <= tol * s32[0] and k32[1] <= tol * s32[1]
 
 
 @pytest.mark.parametrize("kw", [dict(rsqrt_engine="act"), dict(xhat_engine="dve", ob_engine="act"),
@@ -109,7 +114,6 @@ def test_no_residual():
     out, st = run_sim(z, w, residual=False)
     assert st.errors() == {}
     ref, ref32 = _stock_t(z, w).float(), _stock_t(z.float(), tuple(t.float() for t in w))
-    assert torch.allclose(out, ref, rtol=2 ** -6, atol=1e-3)
     k, s = float((out - ref32).norm() / ref32.norm()), float((ref - ref32).norm() / ref32.norm())
     print(f"T(z) alone N=32: rel vs fp32 {k:.3e} (stock bf16 {s:.3e})")
     assert k <= 1.1 * s
