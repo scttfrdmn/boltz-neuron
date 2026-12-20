@@ -13,6 +13,8 @@ per-engine timeline. Runs on any x86 host with the Neuron SDK (compile-only trn2
     python scripts/k24_offline_engines.py table /tmp/k24off/*/
     # K-24 v2 kernel (boltz_neuron/k24v2_kernel.py), same call shape (batch = H x rows, LNC=2)
     python scripts/k24_offline_engines.py compile --impl v2 --j 960 --out /tmp/k24off/j960_v2
+    # SP-TRANSITION pair transition kernel over N*N pairs (one LNC=2 call; --t-kw: kernel kwargs as JSON)
+    python scripts/k24_offline_engines.py compile --impl transition --j 416 --out /tmp/k24off/tr416
     # on trn2: run the same NEFF with the profiler, then put the device engine fields next to the model
     neuron-explorer capture -n /tmp/k24off/j960/kernel.neff -s /tmp/k24off/j960/dev.ntff --num-exec 3
     neuron-explorer view -n /tmp/k24off/j960/kernel.neff -s /tmp/k24off/j960/dev.ntff \
@@ -88,6 +90,13 @@ def compile_kernel(a):
                 np.zeros((H, J, J), bf))
         kw = dict(scale=1.0 / math.sqrt(D), dge=a.dge, **json.loads(a.v2_kw))
         fn = k24v2_attention
+    elif a.impl == "transition":
+        # SP-TRANSITION pair transition (boltz_neuron/transition_nki_kernel.py): z [N*N, 128] bf16 + LayerNorm /
+        # fc1 / fc2 / fc3 weights, one LNC=2 call over all N*N pairs (--j = N)
+        from boltz_neuron.transition_nki_kernel import compile_args, pair_transition
+        args = compile_args(J)
+        kw = {k: tuple(v) if isinstance(v, list) else v for k, v in json.loads(a.t_kw).items()}   # lookahead
+        fn = pair_transition
     else:
         from boltz_neuron.k24nkilib.core.attention.attention_cte import attention_cte
         args = (np.zeros((B, J, D), bf), np.zeros((B, D, J), bf), np.zeros((B, J, D), bf))
@@ -104,6 +113,7 @@ def compile_kernel(a):
                         output_arg_names=[s.name for s in nir.descriptor.output_specs])
     meta = {"impl": a.impl, "v2_kw": json.loads(a.v2_kw) if a.impl == "v2" else None,
             "v3_kw": json.loads(a.v3_kw) if a.impl == "v3" else None, "node": a.node, "rows": a.rows,
+            "t_kw": json.loads(a.t_kw) if a.impl == "transition" else None,
             "J": J, "B": B, "D": D, "H": H, "lnc": a.lnc, "dge": a.dge, "pt": a.pt if a.impl != "v2" else "-",
             "tp_out": a.tp_out,
             "mac_count_nki": nir.mac_count, "scheduling": nir.scheduling, "allocation": nir.allocation,
@@ -200,13 +210,16 @@ def analyze(d, nc="nc00", top=6):
     sim = json.load(open(pj[0]))
     ev = sim["engine_events"]
     makespan = max(e["start_ts"] + e["duration_ns"] for lst in ev.values() for e in lst)
-    est = None
+    est, spill = None, None
     log = os.path.join(d, "log-neuron-cc.txt")
     if os.path.exists(log):
         for line in open(log, errors="replace"):
             m = re.search(rf"\({nc}/sg00\) \[PerfSimPass\]: perf_sim_at_end: Estimated latency \(ns\).*: (\d+)", line)
             if m:
                 est = int(m.group(1))
+            m = re.search(rf"Peak internal HBM memory usage of {nc}/sg00: (\d+)B \(including (\d+)B anticipated spills", line)
+            if m:
+                spill = {"internal_hbm_bytes": int(m.group(1)), "sb_spill_bytes": int(m.group(2))}
     src_cache = {}
 
     def src(loc):
@@ -217,7 +230,7 @@ def analyze(d, nc="nc00", top=6):
             except OSError:
                 src_cache[path] = []
         lines = src_cache.get(path, [])
-        txt = lines[int(ln) - 1].strip() if ln.isdigit() and int(ln) <= len(lines) else ""
+        txt = lines[int(ln) - 1].strip() if ln.isdigit() and 1 <= int(ln) <= len(lines) else ""
         return f"L{ln} {txt[:60]}"
 
     engines = {}
@@ -261,13 +274,17 @@ def analyze(d, nc="nc00", top=6):
         p = os.path.join(d, nc, "sg00", name)
         if os.path.exists(p):
             res[name] = open(p).read()
+    m = re.search(r"ACT_TABLE_LOAD\s*│\s*(\d+)", res.get("instruction_stats.txt", ""))
+    res["act_table_loads"] = int(m.group(1)) if m else 0
+    res["spill"] = spill
     return res
 
 
 def report(res):
     m = res.get("meta", {})
     print(f"== {res['dir']} ({res['nc']})  J={m.get('J')} B={m.get('B')} D={m.get('D')} env={m.get('env')}")
-    print(f"   perf_sim makespan {res['makespan_ns'] / 1e3:.1f} us (log perf_sim_at_end {res['perf_sim_at_end_ns']})")
+    print(f"   perf_sim makespan {res['makespan_ns'] / 1e3:.1f} us (log perf_sim_at_end {res['perf_sim_at_end_ns']}); "
+          f"ACT_TABLE_LOAD {res.get('act_table_loads')}; spill {res.get('spill')}")
     print(f"   {'eng':5s} {'instr':>7s} {'sum_us':>9s} {'occ_us':>9s} {'occ%':>6s} {'out_Melem':>10s}  notes")
     for name, r in res["engines"].items():
         note = ""
@@ -315,6 +332,8 @@ def table(results):
             knobs = f"v3 {m.get('node')}" + "".join(f",{k}={v}" for k, v in (m.get("v3_kw") or {}).items()) + ";"
         elif m.get("impl") == "k62v3":
             knobs = "k62v3;"
+        elif m.get("impl") == "transition":
+            knobs = "tr" + "".join(f",{k}={v}" for k, v in (m.get("t_kw") or {}).items()) + ";"
         knobs += ",".join(f"{k[len('BOLTZ_NEURON_K24_'):]}={v}" for k, v in sorted(m.get("env", {}).items())
                          if k not in ("BOLTZ_NEURON_K24_DGE", "BOLTZ_NEURON_K24_PT")) + (",TPOUT" if m.get("tp_out")
                                                                                           else "")
@@ -390,11 +409,13 @@ def main(argv=None):
     c.add_argument("--dge", default=os.environ.get("BOLTZ_NEURON_K24_DGE", "none"))
     c.add_argument("--pt", default=os.environ.get("BOLTZ_NEURON_K24_PT", "dma"))
     c.add_argument("--tp-out", action="store_true")
-    c.add_argument("--impl", choices=("cte", "v2", "v3", "k62v3"), default="cte",
+    c.add_argument("--impl", choices=("cte", "v2", "v3", "k62v3", "transition"), default="cte",
                    help="cte: vendored attention_cte (current K-24); v2: boltz_neuron/k24v2_kernel.py (K-24 v2); "
-                        "v3: boltz_neuron/k24v3_kernel.py (K-24 v3, --node); k62v3: K-62 tri_attn_shift core")
+                        "v3: boltz_neuron/k24v3_kernel.py (K-24 v3, --node); k62v3: K-62 tri_attn_shift core; "
+                        "transition: boltz_neuron/transition_nki_kernel.py over N*N pairs (--j = N, --t-kw)")
     c.add_argument("--v2-kw", default="{}", help="v2 kernel kwargs as JSON, e.g. '{\"group\": 2, \"lag\": 2}'")
     c.add_argument("--v3-kw", default="{}", help="v3 kernel kwargs as JSON, e.g. '{\"unit\": \"chunk\"}'")
+    c.add_argument("--t-kw", default="{}", help="transition kernel kwargs as JSON, e.g. '{\"hidden\": \"stock\"}'")
     c.add_argument("--node", choices=("start", "end"), default="start", help="v3: starting / ending node layout")
     c.add_argument("--postsched-trace", action="store_true", help="also --dump-postsched-trace (ps_trace.*.json)")
     c.add_argument("--out", required=True)
