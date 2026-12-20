@@ -427,12 +427,11 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
                 nisa.tensor_scalar(dst=lf[0:qbn, s0:s0 + n], data=src[0:qbn, s0:s0 + n, D], op0=nl.maximum,
                                    operand0=L_FLOOR, engine=dve)
                 nisa.reciprocal(dst=lf[0:qbn, s0:s0 + n], data=lf[0:qbn, s0:s0 + n])
-            if gate_mul == "dve":       # (O * 1/l) * g per head, O from PSUM, the 1 / l per partition
+            if gate_mul == "dve":       # (O * 1/l) * g per head, O from PSUM, the 1 / l per partition (DVE only)
                 for k in range(n):
                     nisa.scalar_tensor_tensor(dst=ob[r % 2][0:qbn, qb, h + k, 0:D], data=src[0:qbn, s0 + k, 0:D],
                                               op0=nl.multiply, operand0=lf[0:qbn, s0 + k:s0 + k + 1],
-                                              op1=nl.multiply, operand1=x[0:qbn, qb, PART["g"] + h + k, 0:D],
-                                              engine=dve)
+                                              op1=nl.multiply, operand1=x[0:qbn, qb, PART["g"] + h + k, 0:D])
             else:
                 nisa.tensor_tensor(dst=tm[0:qbn, s0:s0 + n, 0:D], data1=src[0:qbn, s0:s0 + n, 0:D],
                                    data2=lf[0:qbn, s0:s0 + n].expand_dim(2).broadcast(2, D), op=nl.multiply,

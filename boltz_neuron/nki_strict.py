@@ -395,6 +395,38 @@ def _transpose_in(op, x):
         _T["tr"].flag(*r, op, f"{v.tile.name}{v.shape}")
 
 
+# Keyword arguments of the nki.isa calls the stand-in knows, from nki 0.8.0 (SDK 2.34) inspect.signature. A keyword
+# outside the set raises TypeError, as the real call does (gate_mul="dve" first passed scalar_tensor_tensor(engine=),
+# which nki 0.8 rejects: the instruction is Vector-engine only).
+REAL_KW = {
+    "dma_copy": {"dst", "src", "priority", "oob_mode", "dge_mode", "engine", "name", "dma_engines"},
+    "dma_transpose": {"dst", "src", "axes", "priority", "dge_mode", "oob_mode", "name"},
+    "tensor_copy": {"dst", "src", "engine", "name"},
+    "memset": {"dst", "value", "engine", "name"},
+    "tensor_scalar": {"dst", "data", "op0", "operand0", "reverse0", "op1", "operand1", "reverse1", "engine", "name"},
+    "tensor_tensor": {"dst", "data1", "data2", "op", "engine", "name"},
+    "scalar_tensor_tensor": {"dst", "data", "op0", "operand0", "op1", "operand1", "reverse0", "reverse1", "reduce_cmd",
+                             "reduce_op", "reduce_res", "name"},
+    "tensor_scalar_reduce": {"dst", "data", "op0", "operand0", "reduce_op", "reduce_res", "reverse0", "reduce_cmd",
+                             "reduce_init", "reduce_res_negate", "name"},
+    "tensor_reduce": {"dst", "op", "data", "axis", "negate", "keepdims", "name", "engine"},
+    "activation": {"dst", "op", "data", "bias", "scale", "reduce_op", "reduce_res", "reduce_cmd", "engine", "name"},
+    "reciprocal": {"dst", "data", "name"},
+    "nc_stream_shuffle": {"dst", "src", "shuffle_mask", "name"},
+    "iota": {"dst", "pattern", "offset", "channel_multiplier", "name"},
+    "tensor_partition_reduce": {"dst", "op", "data", "name"},
+    "nc_matmul": {"dst", "stationary", "moving", "is_stationary_onezero", "is_moving_onezero", "is_transpose",
+                  "accumulate", "tile_position", "tile_size", "perf_mode", "name"},
+    "nc_transpose": {"dst", "data", "engine", "name"},
+}
+
+
+def _check_kw(op, kw):
+    bad = sorted(set(kw) - REAL_KW.get(op.split("(")[0], set(kw)))
+    if bad:
+        raise TypeError(f"{op}() got unexpected keyword argument(s) {bad} (nki 0.8 signature)")
+
+
 class _Names:
     """Attribute namespace returning a constant per name (ops, engines, dge modes, reduce commands)."""
 
@@ -454,6 +486,7 @@ def _make_fake():
     def nc_matmul(dst, stationary, moving, accumulate=None, is_transpose=False, tile_position=None, tile_size=None,
                   **kw):
         op = "nc_matmul(is_transpose)" if is_transpose else "nc_matmul"
+        _check_kw("nc_matmul", kw)
         count(op)
         tr = _T["tr"]
         _read(op, stationary, moving)
@@ -478,6 +511,7 @@ def _make_fake():
 
     def nc_transpose(dst, data, engine=None, **kw):
         op = "nc_transpose"
+        _check_kw(op, kw)
         count(op)
         _read(op, data)
         _transpose_in(op, data)
@@ -490,6 +524,7 @@ def _make_fake():
 
     def simple(op, dsts, srcs):
         def f(*a, **kw):
+            _check_kw(op, kw)
             count(op)
             vals = dict(zip(f.params, a))
             vals.update(kw)
