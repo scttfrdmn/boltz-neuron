@@ -107,6 +107,7 @@ code). Install mechanics as sp_trimul_layout: the slots are replaced in every lo
 compiled trimul graphs are dropped.
 """
 
+import functools
 import os
 import sys
 
@@ -148,6 +149,7 @@ def supported(x, *tensors, device_types=("neuron",)):
 
 _DEVICE_TYPES = ("neuron",)   # tests set ("cpu",) together with an emulated KERNELS
 MID_MODES = ("split", "fused")
+RSTD_MODES = ("act", "gps")     # = trimul_nki_kernels.RSTD_MODES (that module needs the Neuron SDK)
 
 
 def _ok(x, *tensors):
@@ -247,12 +249,16 @@ def _patch_modules():
     return mods
 
 
-def install(kernels=None, mid="split", tail="stock", msa="stock"):
+def install(kernels=None, mid="split", tail="stock", msa="stock", rstd="act"):
     """Replace the four trimul graph functions in every loaded patches copy; return how many copies were patched.
     `kernels`: name -> callable (default: the NKI kernels at this process's LNC; ImportError without the SDK).
     `mid`: how `_tm_mid` runs (make_slots). `tail`: "stock" = `_tail_plus_pro` keeps the previous prologue inside
     its graph (faster on the device, see the module docstring); "nki" = the NKI prologue there too. `msa`: the same
-    choice for the MSA layer graph `_msa_mtr_opm_pro`."""
+    choice for the MSA layer graph `_msa_mtr_opm_pro`. `rstd`: the kernels' LayerNorm 1 / sqrt, "act" (ACT rsqrt) or
+    "gps" (the rsqrt on GpSimd, no ACT table switch to the gate sigmoid; trimul_nki_kernels.RSTD_MODES); "act" calls
+    the kernels exactly as before."""
+    if rstd not in RSTD_MODES:
+        raise ValueError(f"rstd={rstd!r}: one of {RSTD_MODES}")
     if mid not in MID_MODES:
         raise ValueError(f"mid={mid!r}: one of {MID_MODES}")
     if tail not in TAIL_MODES:
@@ -261,6 +267,8 @@ def install(kernels=None, mid="split", tail="stock", msa="stock"):
         raise ValueError(f"msa={msa!r}: one of {MSA_MODES}")
     if kernels is None:
         kernels = _nki_kernels(int(os.environ.get("NEURON_LOGICAL_NC_CONFIG", "2") or "2"))
+    if rstd != "act":
+        kernels = {k: functools.partial(f, rstd=rstd) for k, f in kernels.items()}
     KERNELS.clear()
     KERNELS.update(kernels)
     n = 0
@@ -307,8 +315,9 @@ def _install(value: str) -> str:
     mid = "fused" if value.strip().lower() == "fused" else "split"
     tail = os.environ.get("BOLTZ_NEURON_TRIMUL_NKI_TAIL", "stock").strip().lower() or "stock"
     msa = os.environ.get("BOLTZ_NEURON_TRIMUL_NKI_MSA", "stock").strip().lower() or "stock"
-    n = install(mid=mid, tail=tail, msa=msa)
+    rstd = os.environ.get("BOLTZ_NEURON_TRIMUL_NKI_RSTD", "act").strip().lower() or "act"
+    n = install(mid=mid, tail=tail, msa=msa, rstd=rstd)
     return (f"split trimul prologue/epilogue/_tm_mid -> NKI kernels (_tm_mid {mid}; _tail_plus_pro prologue {tail}; "
-            f"_msa_mtr_opm_pro prologue {msa}; "
+            f"_msa_mtr_opm_pro prologue {msa}; LayerNorm rstd {rstd}; "
             f"LNC={os.environ.get('NEURON_LOGICAL_NC_CONFIG', '2')}; neuron bf16 c=128 only, else the previous path; "
             f"{n} patches module(s))")

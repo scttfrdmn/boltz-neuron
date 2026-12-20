@@ -143,3 +143,27 @@ def test_pair_chain_through_patches(n, mid, simulated):
     # N = 32/64), well below their common error against fp32 (4.7e-3), which must stay the same.
     stock32 = float((ref.float() - ref32).norm() / ref32.norm())
     check(f"pair chain N={n} mid={mid} z", out, ref, ref32, max_rel=0.5 * stock32, max_frac=0.3, max_ulps=4)
+
+
+@pytest.mark.parametrize("n", (48, 128))
+def test_rstd_gps(n):
+    """rstd="gps" (the rsqrt on GpSimd): within the same bounds against stock bf16 and fp32 as "act"."""
+    g, z, mask = _inputs(n, seed=200)
+    (pro1, epi1), (pro2, _) = _weights(g), _weights(g)
+    NN = n * n
+    out = sim("trimul_prologue")(z.reshape(NN, C), mask.reshape(-1), *pro1, rstd="gps")
+    ref, ref32 = P._tm_prologue(z, mask, *pro1), P._tm_prologue(z.float(), mask.float(), *f32(pro1))
+    for nm, o, r, r32 in zip(("xn", "a", "b"), out, ref, ref32):
+        check(f"prologue rstd=gps N={n} {nm}", o, r, r32)
+    xn, a, b = ref
+    o = torch.bmm(a, b.transpose(1, 2))
+    o2, xn2 = o.reshape(C, NN), xn.reshape(NN, C)
+    ref = P._tm_epilogue_res(o, xn, *epi1, z)
+    ref32 = P._tm_epilogue_res(o.float(), xn.float(), *f32(epi1), z.float())
+    check(f"epilogue_res rstd=gps N={n}", sim("trimul_epilogue")(o2, xn2, *epi1, res=z.reshape(NN, C), rstd="gps"),
+          ref, ref32)
+    outs = sim("trimul_mid")(o2, xn2, *epi1, z.reshape(NN, C), mask.reshape(-1), *pro2, rstd="gps")
+    refs = P._tm_mid(o, xn, *epi1, z, mask, *pro2)
+    refs32 = P._tm_mid(o.float(), xn.float(), *f32(epi1), z.float(), mask.float(), *f32(pro2))
+    for nm, ot, r, r32 in zip(("z", "xn2", "a2", "b2"), outs, refs, refs32):
+        check(f"mid rstd=gps N={n} {nm}", ot, r, r32)

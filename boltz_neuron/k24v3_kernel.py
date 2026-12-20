@@ -30,6 +30,15 @@ Per head pair (LNC=2: one pair per core) and pair row i, the two heads are two P
   out = bf16((O * (1 / max(l, 2^-115))) * sigmoid(g))   per PV batch (both heads of a query block): one DVE
                                           reciprocal of l from PSUM, one DVE multiply (1 / l broadcast over d) into
                                           fp32 SBUF, one GpSimd gate multiply
+  pv="vstat" (opt-in) swaps the PV operands: per (row, head, 512-query chunk)
+  O'^T[d, q] = sum_kt V'^T P^T            PE, V' [keys, 33] stationary, P^T moving (<= 512 q), fp32 PSUM accumulate
+                                          over the key tiles, one bank per (head, chunk): 2 matmuls per (row, head,
+                                          key tile) at J = 960 instead of 8, each with a 33-column weight load
+  bf16(O'^T) -> SBUF                      DVE, one copy per (head, chunk), into the tri block (free after the
+                                          prologue; its partitions 32..63 are zeroed per head pair, the transpose pad)
+  [O | l][q] = PE transpose               per 128-query block and head: bf16, 64 input partitions -> [q, 64] bf16 PSUM,
+                                          then the epilogue above unchanged. O and l are rounded to bf16 before 1 / l
+                                          (k24v3_ref.v3(o_bf16=True)).
 The shift c bounds every score of query q from above (Cauchy-Schwarz, tutorial #79 step 1), so no row max is taken and
 exp never overflows; it is a per-query constant, so the softmax is unchanged. The denominator floor 2^-115 is a
 virtual key: when J % 128 != 0, the last key tile's first spare partition carries K' = 0, B^T = 0 (so P = 1) and
@@ -59,6 +68,8 @@ DA = 33                  # D + 1 contraction rows per slot
 L_FLOOR = 2.0 ** -115    # denominator floor (as k24v2_kernel / k24v3_ref)
 INF = 1e9                # key-mask magnitude (as Boltz)
 SQRT_MIN = 2.0 ** -110   # added to |q|^2 max|k|^2 before the sqrt (its accurate input range starts at 2^-116)
+GATE_MIN = -28.0         # gate_engine="exp_act": g clamped here first, so exp(-g) + 1 < 2^42 (ACT reciprocal's accurate
+                         # input range); sigmoid(-28) = 6.9e-13
 NBLK = 8                 # 64-column blocks per natural row: q_h0 q_h1 k_h0 k_h1 v_h0 v_h1 g_h0 g_h1
 PART = {"q": 0, "k": 2, "v": 4, "g": 6}
 
@@ -68,12 +79,16 @@ def _rup(n):
     return 32 if n <= 32 else (64 if n <= 64 else PMAX)
 
 
-def plan(I, J, H=4, D=32, nprog=2, unit="row", s_bufs=1, pv_bufs=2, tp_bufs=1):
+def plan(I, J, H=4, D=32, nprog=2, unit="row", s_bufs=1, pv_bufs=2, tp_bufs=1, pv="pt"):
     """Static tiling and PSUM bank map of one call. Pure Python (CPU tests and scripts use it too).
-    ktiles: (k0, kn, kne) with kne = kn + 1 on the last tile when it carries the virtual key (J % 128 != 0)."""
+    ktiles: (k0, kn, kne) with kne = kn + 1 on the last tile when it carries the virtual key (J % 128 != 0).
+    pv="vstat": the PV banks hold the O'^T accumulators (one bank per (head, 512-query chunk) group of a batch) and the
+    bf16 transposes of O'^T back to [q, 33] get a bank pair "OT" of their own when two banks are left, else they share
+    the TP pairs (row unit above 512 queries: S takes 4 banks). It needs no more PSUM or SBUF than "pt"."""
     assert D == 32 and H % 2 == 0 and (H // 2) % nprog == 0, (D, H, nprog)
     assert J % 32 == 0 and 32 <= J <= 1024, J
     assert unit in ("row", "chunk"), unit
+    assert pv in ("pt", "vstat"), pv
     vk = J % PMAX != 0
     starts = list(range(0, J, PMAX))
     ktiles = [(k0, min(PMAX, J - k0), min(PMAX, J - k0) + (1 if vk and k0 == starts[-1] else 0)) for k0 in starts]
@@ -91,14 +106,22 @@ def plan(I, J, H=4, D=32, nprog=2, unit="row", s_bufs=1, pv_bufs=2, tp_bufs=1):
     banks["TP"] = [b + 2 * t for t in range(tp_bufs)]      # each: 2 banks (the Q and the K transpose of a key tile)
     b += 2 * tp_bufs
     banks["MISC"] = banks["TP"][-1]            # 1-row broadcasts share the last transpose pair (tiny, rare)
+    if pv == "vstat":
+        if b + 2 <= NBANKS:
+            banks["OT"] = [b]                  # one pair: the two heads' [q, 64] bf16 transposes of a query block
+            b += 2
+        else:
+            banks["OT"] = list(banks["TP"])
     assert b <= NBANKS, (b, banks)
     pairs = H // 2
     return {"ktiles": ktiles, "units": units, "qblocks": [(q0, min(PMAX, J - q0)) for q0 in range(0, J, PMAX)],
-            "nbw": nbw, "banks": banks, "psum_banks": b, "pairs_per_prog": pairs // nprog, "rows": I, "vk": vk}
+            "nbw": nbw, "banks": banks, "psum_banks": b, "pairs_per_prog": pairs // nprog, "rows": I, "vk": vk,
+            "pv": pv}
 
 
 def sbuf_bytes(J, I, unit="row", t_bufs=2, x_bufs=3, pv_bufs=2):
-    """Per-partition SBUF bytes of the kernel's allocations (the budget the design caps at ~129 of 184 KiB)."""
+    """Per-partition SBUF bytes of the kernel's allocations (the budget the design caps at ~129 of 184 KiB).
+    pv="vstat" allocates nothing more: its bf16 O'^T staging is the tri block of the prologue."""
     nkt = (J + PMAX - 1) // PMAX
     W = J if unit == "row" else QC
     parts = {"bias B^T (2 heads fp32)": 2 * nkt * J * 4, "P^T (2 units x 2 slots bf16)": 2 * 2 * nkt * W * 2,
@@ -115,14 +138,32 @@ def sbuf_bytes(J, I, unit="row", t_bufs=2, x_bufs=3, pv_bufs=2):
 
 @nki.jit
 def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.0, unit="row", s_bufs=1, pv_bufs=2,
-                    tp_bufs=1, t_bufs=2, tp_evict="dve", bias_add="head", sq_engine="act", dge="none"):
+                    tp_bufs=1, t_bufs=2, tp_evict="dve", bias_add="head", sq_engine="act", dge="none",
+                    gate_engine="exp", pv="pt", gate_mul="gps", dma="row"):
     """softmax(scale q k^T + bias) v * sigmoid(g) per pair row and head; see the module docstring.
     unit: "row" = one score / exp instruction per (key tile, head) over all J queries (P^T double-buffered per row),
     "chunk" = per 512 queries. s_bufs / pv_bufs / tp_bufs: PSUM buffers (score tiles per head, PV groups, transpose
     pairs). tp_evict: engine of the Q / K transpose evictions (dve | act | alt). offset: constant shift folded into c.
     bias_add: "head" = one score tile and one DVE bias add per head (the PE computes the other head's scores while
     DVE adds), "pair" = both heads in one tile and one DVE add (half the DVE instructions; with one score buffer the PE
-    and DVE then alternate per key tile). sq_engine: engine of the per-row |q|^2 / |k|^2 squares (act | dve | gps)."""
+    and DVE then alternate per key tile). sq_engine: engine of the per-row |q|^2 / |k|^2 squares (act | dve | gps).
+    gate_engine: the per-row gate sigmoid. exp (default) = 1 / (1 + exp(-g)): exp on ACT, which already holds the exp
+    table for P^T, then a DVE add and reciprocal, fp32 until the bf16 result; exp_act = ACT only for the
+    transcendentals: DVE clamps g at GATE_MIN, ACT exp(-g), ACT reciprocal(e + 1) (the + 1 as the activation bias; no
+    DVE reciprocal, which the compiler's model puts at 3.3 us per row at 960 on the DVE critical path); act = ACT
+    sigmoid (a second activation table, so a table switch per row); gps = GpSimd sigmoid (window 12, N=960: ~23 us per
+    row, GpSimd alone on the core for 19 of the 80 ms per call; tutorial #79).
+    pv: layout of the PV matmuls. pt (default) = P^T stationary (<= 128 queries), [V | 1] moving (33 columns), one
+    128 x 128 weight load per (row, head, query block, key tile); vstat = [V | 1] stationary, P^T moving (<= 512
+    queries) into O'^T, then a bf16 eviction and one bf16 PE transpose per (head, 128-query block) back to [q, 33]
+    before the same epilogue (O and l rounded to bf16 before 1 / l; module docstring).
+    gate_mul: the epilogue's gate multiply. gps (default) = O / l on DVE into fp32 SBUF, then the gate multiply on
+    GpSimd (window 12, N=960: ~5 ms per call per core on GpSimd); dve = one DVE scalar_tensor_tensor per head,
+    (O * 1/l) * g straight from PSUM (same operations and order, nothing on GpSimd).
+    dma: the per-row natural-block loads and output stores. row (default) = one DMA per key tile / query block (2 x 8
+    per row at 960, all on the sync queue; window 12: Sync alone ~5 ms per call per core); coalesced = the 128-row
+    tiles in one access pattern plus the tail tile (2 + 2 per row at 960; same bytes and descriptors); coalesced_hw =
+    coalesced, with the stores on the ACT queue's hardware DGE (dge_mode=hwdge, engine=scalar)."""
     if transposed:
         J, I, F = qkvg.shape
     else:
@@ -133,11 +174,14 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
     assert tuple(tri.shape) == (J, J, H) and tuple(tok.shape) == (1, J) and tuple(rows.shape) == (1, I)
     assert tp_evict in ("dve", "act", "alt") and bias_add in ("head", "pair") and sq_engine in ("act", "dve", "gps"), (
         tp_evict, bias_add, sq_engine)
+    assert gate_engine in ("exp", "exp_act", "act", "gps"), gate_engine
+    assert pv in ("pt", "vstat") and gate_mul in ("gps", "dve"), (pv, gate_mul)
+    assert dma in ("row", "coalesced", "coalesced_hw"), dma
     if nl.program_ndim() != 0:
         nprog, pid = nl.num_programs(axes=0), nl.program_id(axis=0)
     else:
         nprog, pid = 1, 0
-    pl = plan(I, J, H, D, nprog, unit, s_bufs, pv_bufs, tp_bufs)
+    pl = plan(I, J, H, D, nprog, unit, s_bufs, pv_bufs, tp_bufs, pv)
     ktiles, units, qblocks, nbw, banks, vk = pl["ktiles"], pl["units"], pl["qblocks"], pl["nbw"], pl["banks"], pl["vk"]
     nkt = len(ktiles)
     nqb = len(qblocks)
@@ -146,16 +190,29 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
     inv = 1.0 / scale
     out = nl.ndarray((J, I, HD) if transposed else (I, J, HD), dtype=qkvg.dtype, buffer=nl.shared_hbm)
     dkw = {"dge_mode": nisa.dge_mode.none} if dge == "none" else {}
+    skw = {"dge_mode": nisa.dge_mode.hwdge, "engine": nisa.scalar_engine} if dma == "coalesced_hw" else dkw
     dve, gps = nisa.vector_engine, nisa.gpsimd_engine
+    # dma != "row": the leading full 128-row key tiles / query blocks go as one DMA each way per row (HBM access
+    # pattern [partition = row in tile, tile, 64-column block, column]); a tail tile keeps its own DMA
+    nfk = sum(1 for _, kn, _ in ktiles if kn == PMAX) if dma != "row" else 0
+    nfq = sum(1 for _, qn in qblocks if qn == PMAX) if dma != "row" else 0
+    assert all(ktiles[t][0] == t * PMAX for t in range(nfk)) and all(qblocks[t][0] == t * PMAX for t in range(nfq))
+    ps_in, ps_out = (I * F, I * HD) if transposed else (F, HD)       # HBM partition strides (elements)
 
     def psum(shape, dtype, bank):
         return nl.ndarray(shape, dtype=dtype, buffer=nl.psum, address=(0, bank * BANK))
 
-    ctr = {"tp": 0, "ev": 0, "pv": 0, "t": 0, "s": 0}
+    ctr = {"tp": 0, "ev": 0, "pv": 0, "t": 0, "s": 0, "ot": 0}
 
     def tp_tile():
         t = psum((PMAX, 2, 2 * QC), nl.bfloat16, banks["TP"][ctr["tp"] % len(banks["TP"])])
         ctr["tp"] += 1
+        return t
+
+    def ot_tile():
+        """pv="vstat": the [q, 64] bf16 transposes of O'^T for the two heads of a query block (one bank each)."""
+        t = psum((PMAX, 2, 2 * QC), nl.bfloat16, banks["OT"][ctr["ot"] % len(banks["OT"])])
+        ctr["ot"] += 1
         return t
 
     def evict(dst, src):
@@ -185,6 +242,7 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
     mkp = nl.ndarray((PMAX, 2), dtype=nl.float32, buffer=nl.sbuf)
     mk1 = nl.ndarray((1, 2), dtype=nl.float32, buffer=nl.sbuf)
     ones1 = nl.ndarray((1, PMAX), dtype=nl.float32, buffer=nl.sbuf)
+    onec = nl.ndarray((PMAX, 1), dtype=nl.float32, buffer=nl.sbuf)       # the activation bias of exp_act's 1 / (e + 1)
     tok1 = nl.ndarray((1, J), dtype=nl.float32, buffer=nl.sbuf)
     rows1 = nl.ndarray((1, I), dtype=nl.float32, buffer=nl.sbuf)
     if W == J:          # prologue-only temporaries alias the T buffers (the main loop has not started)
@@ -204,6 +262,7 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
 
     # ---------------------------------------------------------------- constants (once per call)
     nisa.memset(dst=ones1, value=1.0)
+    nisa.memset(dst=onec, value=1.0)
     nisa.memset(dst=tr, value=0.0)
     nisa.memset(dst=tokc, value=0.0)
     nisa.memset(dst=mbn, value=0.0)
@@ -280,17 +339,39 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
                         nisa.tensor_tensor(dst=mbn[0:qn, qt, 0:2], data1=mbn[0:qn, qt, 0:2], data2=part[0:qn, 0:2],
                                            op=nl.maximum, engine=dve)
         nisa.tensor_scalar(dst=mbp, data=mbn, op0=nl.add, operand0=offset, op1=nl.multiply, operand1=inv, engine=dve)
+        if pv == "vstat":   # the tri block is now the bf16 O'^T staging [d, q, head]: zero its transpose pad rows
+            nisa.memset(dst=tr[32:_rup(DA), 0:J, 0:2], value=0.0)
 
         # ------------------------------------------------------------ per-row front end
         def prep(r):
             """Natural blocks of row r, the gate, the norms and the shift c (written into the q blocks' column 32).
             Returns the row's transposes as deferred jobs (one per key tile: its Q and K blocks)."""
             x = xs[r % 3]
+            if nfk > 1:
+                off = r * F + cb if transposed else r * J * F + cb
+                nisa.dma_copy(dst=x[0:PMAX, 0:nfk, 0:NBLK, 0:D],
+                              src=qkvg.ap(pattern=[[ps_in, PMAX], [PMAX * ps_in, nfk], [D, NBLK], [1, D]], offset=off),
+                              **dkw)
             for jb, (j0, jn, _) in enumerate(ktiles):
+                if jb < nfk and nfk > 1:
+                    continue
                 src = qkvg[j0:j0 + jn, r, cb:cb + 8 * D] if transposed else qkvg[r, j0:j0 + jn, cb:cb + 8 * D]
                 nisa.dma_copy(dst=x[0:jn, jb, 0:NBLK, 0:D], src=src, **dkw)
             g = x[:, :, PART["g"]:PART["g"] + 2, 0:D]
-            nisa.activation(dst=g, op=nl.sigmoid, data=g, engine=gps)
+            if gate_engine == "gps":
+                nisa.activation(dst=g, op=nl.sigmoid, data=g, engine=gps)
+            elif gate_engine == "act":
+                nisa.activation(dst=g, op=nl.sigmoid, data=g)
+            elif gate_engine == "exp_act":  # fp32 in the squares' scratch, as exp
+                e = sq[:, :, 0:2, :]
+                nisa.tensor_scalar(dst=e, data=g, op0=nl.maximum, operand0=GATE_MIN, engine=dve)
+                nisa.activation(dst=e, op=nl.exp, data=e, scale=-1.0)
+                nisa.activation(dst=g, op=nl.reciprocal, data=e, bias=onec)
+            else:           # fp32 in the squares' scratch (free until the squares below); exp(-g) = inf -> 1 / inf = 0
+                e = sq[:, :, 0:2, :]
+                nisa.activation(dst=e, op=nl.exp, data=g, scale=-1.0)
+                nisa.tensor_scalar(dst=e, data=e, op0=nl.add, operand0=1.0, engine=dve)
+                nisa.reciprocal(dst=g, data=e)
             qk = x[:, :, 0:4, 0:D]
             if sq_engine == "act":
                 nisa.activation(dst=sq, op=nl.square, data=qk)
@@ -323,7 +404,55 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
         # ------------------------------------------------------------ PV groups and output
         done = {}
 
-        def pv_batch(batch):
+        def runs_of(batch):
+            """Runs of consecutive groups (r, u, ub, h, block) with the same row and block and consecutive heads."""
+            runs = []
+            for gi, b in enumerate(batch):
+                if runs and runs[-1][1][0] == b[0] and runs[-1][1][4] == b[4] and b[3] == runs[-1][1][3] + runs[-1][2]:
+                    runs[-1][2] += 1
+                else:
+                    runs.append([gi, b, 1])
+            return runs
+
+        def finish(src, s0, tm, r, qb, h, n):
+            """Heads h .. h + n - 1 of row r's query block qb, [O | l] in src[0:qbn, s0:s0 + n, 0:DA] (PSUM): 1 / l and
+            O / l on DVE (lf / tm slots s0 ..), the gate multiply on GpSimd (gate_mul="dve": both in one DVE op per
+            head);
+            the output DMAs once the row is done."""
+            x = xs[r % 3]
+            qbn = qblocks[qb][1]
+            if vk:          # l >= 2^-115 already (the virtual key)
+                nisa.reciprocal(dst=lf[0:qbn, s0:s0 + n], data=src[0:qbn, s0:s0 + n, D])
+            else:
+                nisa.tensor_scalar(dst=lf[0:qbn, s0:s0 + n], data=src[0:qbn, s0:s0 + n, D], op0=nl.maximum,
+                                   operand0=L_FLOOR, engine=dve)
+                nisa.reciprocal(dst=lf[0:qbn, s0:s0 + n], data=lf[0:qbn, s0:s0 + n])
+            if gate_mul == "dve":       # (O * 1/l) * g per head, O from PSUM, the 1 / l per partition (DVE only)
+                for k in range(n):
+                    nisa.scalar_tensor_tensor(dst=ob[r % 2][0:qbn, qb, h + k, 0:D], data=src[0:qbn, s0 + k, 0:D],
+                                              op0=nl.multiply, operand0=lf[0:qbn, s0 + k:s0 + k + 1],
+                                              op1=nl.multiply, operand1=x[0:qbn, qb, PART["g"] + h + k, 0:D])
+            else:
+                nisa.tensor_tensor(dst=tm[0:qbn, s0:s0 + n, 0:D], data1=src[0:qbn, s0:s0 + n, 0:D],
+                                   data2=lf[0:qbn, s0:s0 + n].expand_dim(2).broadcast(2, D), op=nl.multiply,
+                                   engine=dve)
+                nisa.tensor_tensor(dst=ob[r % 2][0:qbn, qb, h:h + n, 0:D], data1=tm[0:qbn, s0:s0 + n, 0:D],
+                                   data2=x[0:qbn, qb, PART["g"] + h:PART["g"] + h + n, 0:D], op=nl.multiply,
+                                   engine=gps)
+            done[r] = done.get(r, 0) + n
+            if done[r] == 2 * nqb:
+                if nfq > 1:
+                    off = r * HD + ocb if transposed else r * J * HD + ocb
+                    dst = out.ap(pattern=[[ps_out, PMAX], [PMAX * ps_out, nfq], [D, 2], [1, D]], offset=off)
+                    nisa.dma_copy(dst=dst, src=ob[r % 2][0:PMAX, 0:nfq, 0:2, 0:D], **skw)
+                for qbi, (qb0, qbn2) in enumerate(qblocks):
+                    if qbi < nfq and nfq > 1:
+                        continue
+                    dst = (out[qb0:qb0 + qbn2, r, ocb:ocb + 2 * D] if transposed
+                           else out[r, qb0:qb0 + qbn2, ocb:ocb + 2 * D])
+                    nisa.dma_copy(dst=dst, src=ob[r % 2][0:qbn2, qbi, 0:2, 0:D], **skw)
+
+        def pv_batch_pt(batch):
             """Up to pv_bufs (row, unit, head, q-block) groups: PV matmuls (one bank each), then per run of groups
             with the same row and q-block (the two heads): 1 / l and O / l on DVE, the gate multiply on GpSimd."""
             ps = psum((PMAX, pv_bufs, QC), nl.float32, banks["PV"])
@@ -334,35 +463,40 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
                 for kt, (k0, kn, kne) in enumerate(ktiles):
                     nisa.nc_matmul(dst=ps[0:qbn, gi, 0:DA], stationary=pt[ub][h][0:kne, kt, qb0 - q0u:qb0 - q0u + qbn],
                                    moving=x[0:kne, kt, PART["v"] + h, 0:DA], accumulate=(kt > 0))
-            runs = []
-            for gi, b in enumerate(batch):
-                if runs and runs[-1][1][0] == b[0] and runs[-1][1][4] == b[4] and b[3] == runs[-1][1][3] + runs[-1][2]:
-                    runs[-1][2] += 1
-                else:
-                    runs.append([gi, b, 1])
             tm = tmo[ctr["pv"] % 2]
             ctr["pv"] += 1
-            for g0, (r, u, ub, h, qb), n in runs:
+            for g0, (r, u, ub, h, qb), n in runs_of(batch):
+                finish(ps, g0, tm, r, qb, h, n)
+
+        def pv_batch_vstat(batch):
+            """Up to pv_bufs (row, unit, head, chunk start c0) groups: O'^T [33, <= 512 q] = V'^T P^T, one fp32 bank
+            each, accumulated over the key tiles. Per run of groups with the same row and chunk (the two heads): the
+            bf16 evictions into the staging tr[0:33, q, head] (DVE), then per 128-query block one bf16 PE transpose
+            per head (64 input partitions: rows 33..63 are the zero pad) into an OT pair, and finish()."""
+            ps = psum((PMAX, pv_bufs, QC), nl.float32, banks["PV"])
+            for gi, (r, u, ub, h, c0) in enumerate(batch):
                 x = xs[r % 3]
-                qbn = qblocks[qb][1]
-                if vk:          # l >= 2^-115 already (the virtual key)
-                    nisa.reciprocal(dst=lf[0:qbn, g0:g0 + n], data=ps[0:qbn, g0:g0 + n, D])
-                else:
-                    nisa.tensor_scalar(dst=lf[0:qbn, g0:g0 + n], data=ps[0:qbn, g0:g0 + n, D], op0=nl.maximum,
-                                       operand0=L_FLOOR, engine=dve)
-                    nisa.reciprocal(dst=lf[0:qbn, g0:g0 + n], data=lf[0:qbn, g0:g0 + n])
-                nisa.tensor_tensor(dst=tm[0:qbn, g0:g0 + n, 0:D], data1=ps[0:qbn, g0:g0 + n, 0:D],
-                                   data2=lf[0:qbn, g0:g0 + n].expand_dim(2).broadcast(2, D), op=nl.multiply,
-                                   engine=dve)
-                nisa.tensor_tensor(dst=ob[r % 2][0:qbn, qb, h:h + n, 0:D], data1=tm[0:qbn, g0:g0 + n, 0:D],
-                                   data2=x[0:qbn, qb, PART["g"] + h:PART["g"] + h + n, 0:D], op=nl.multiply,
-                                   engine=gps)
-                done[r] = done.get(r, 0) + n
-                if done[r] == 2 * nqb:
-                    for qbi, (qb0, qbn2) in enumerate(qblocks):
-                        dst = (out[qb0:qb0 + qbn2, r, ocb:ocb + 2 * D] if transposed
-                               else out[r, qb0:qb0 + qbn2, ocb:ocb + 2 * D])
-                        nisa.dma_copy(dst=dst, src=ob[r % 2][0:qbn2, qbi, 0:2, 0:D], **dkw)
+                q0u, qnu = units[u]
+                cn = min(QC, q0u + qnu - c0)
+                for kt, (k0, kn, kne) in enumerate(ktiles):
+                    nisa.nc_matmul(dst=ps[0:DA, gi, 0:cn], stationary=x[0:kne, kt, PART["v"] + h, 0:DA],
+                                   moving=pt[ub][h][0:kne, kt, c0 - q0u:c0 - q0u + cn], accumulate=(kt > 0))
+            for g0, (r, u, ub, h, c0), n in runs_of(batch):
+                q0u, qnu = units[u]
+                cn = min(QC, q0u + qnu - c0)
+                for i in range(n):
+                    nisa.tensor_copy(dst=tr[0:DA, c0:c0 + cn, h + i], src=ps[0:DA, g0 + i, 0:cn], engine=dve)
+                for qb, (qb0, qbn) in enumerate(qblocks):
+                    if not c0 <= qb0 < c0 + cn:
+                        continue
+                    ot = ot_tile()
+                    for i in range(n):
+                        nisa.nc_transpose(dst=ot[0:qbn, i, 0:_rup(DA)], data=tr[0:_rup(DA), qb0:qb0 + qbn, h + i])
+                    tm = tmo[ctr["pv"] % 2]
+                    ctr["pv"] += 1
+                    finish(ot, 0, tm, r, qb, h, n)
+
+        pv_batch = pv_batch_vstat if pv == "vstat" else pv_batch_pt
 
         # ------------------------------------------------------------ main loop (software-pipelined in program order)
         jobs = prep(0)
@@ -419,8 +553,11 @@ def k24v3_attention(qkvg, tri, tok, rows, scale=1.0, transposed=False, offset=0.
                 while pending:
                     pv_batch(pending[:pv_bufs])
                     del pending[:pv_bufs]
-                pending = [(r, u, ub, h, qb) for qb, (qb0, _) in enumerate(qblocks) if q0u <= qb0 < q0u + qnu
-                           for h in range(2)]
+                if pv == "vstat":       # one group per (head, 512-query chunk of the unit)
+                    pending = [(r, u, ub, h, c0) for c0 in range(q0u, q0u + qnu, QC) for h in range(2)]
+                else:
+                    pending = [(r, u, ub, h, qb) for qb, (qb0, _) in enumerate(qblocks) if q0u <= qb0 < q0u + qnu
+                               for h in range(2)]
             while tjobs:
                 transpose_job(tjobs.pop(0))
         while pending:

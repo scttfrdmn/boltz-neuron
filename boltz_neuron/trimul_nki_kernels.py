@@ -19,6 +19,12 @@ F = 512          # pairs per chunk: one fp32 PSUM bank on NeuronCore-v3
 EPS = 1e-5       # nn.LayerNorm default (Boltz norm_in / norm_out)
 FP32 = nl.float32
 BF16 = nl.bfloat16
+# LayerNorm 1 / sqrt(var + eps): "act" = ACT rsqrt (default); "gps" = the same activation on GpSimd ([128, ns]
+# elements per chunk; GpSimd is otherwise idle here). The rsqrt and the gate sigmoid sit in different ACT tables: the
+# perf model (SDK 2.34, N = 416) counts 1.7 / 1.2 / 2.5 ACT_TABLE_LOAD per 512-pair chunk in prologue / epilogue(res)
+# / mid with "act" (tutorial #80); "gps" leaves ACT the sigmoid table. A DVE (var + eps) ^ -0.5 passes nki.simulate
+# but neuronx-cc 2.34 rejects pow in tensor_scalar.
+RSTD_MODES = ("act", "gps")
 
 
 def _shard():
@@ -56,7 +62,7 @@ def _transposed_weight(w, row0, dtype):
     return wt
 
 
-def _layer_norm_pm(src, ns, lw4, lb4):
+def _layer_norm_pm(src, ns, lw4, lb4, rstd="act"):
     """LayerNorm over the free (channel) axis of a pair-major [P, ns, C] tile (SBUF or PSUM) -> bf16 SBUF tile.
 
     fp32 throughout with one rounding at the end, as the port's graph (torch-neuronx decomposes a bf16
@@ -69,7 +75,9 @@ def _layer_norm_pm(src, ns, lw4, lb4):
         nisa.bn_stats(dst=st[:, t, :], data=src[:, t, :])
         nisa.bn_aggr(dst=ag[:, t, :], data=st[:, t, :])
     rs = nl.ndarray((P, ns), dtype=FP32, buffer=nl.sbuf)
-    nisa.activation(dst=rs, op=nl.rsqrt, data=ag[:, :, 1], bias=EPS)
+    # rstd="gps": no ACT table switch between this and the gate sigmoid (RSTD_MODES)
+    nisa.activation(dst=rs, op=nl.rsqrt, data=ag[:, :, 1], bias=EPS,
+                    **({"engine": nisa.gpsimd_engine} if rstd == "gps" else {}))
     nm = nl.ndarray((P, ns), dtype=FP32, buffer=nl.sbuf)
     nisa.scalar_tensor_tensor(dst=nm, data=ag[:, :, 0], op0=nl.multiply, operand0=-1.0, op1=nl.multiply, operand1=rs)
     xh = nl.ndarray((P, ns, C), dtype=FP32, buffer=nl.sbuf)
@@ -144,11 +152,12 @@ def _prologue_setup(ln_w, ln_b, w_p, w_g, C):
 
 
 @nki.jit
-def trimul_prologue(x, mask, ln_w, ln_b, w_p, w_g, emit_xn=True):
+def trimul_prologue(x, mask, ln_w, ln_b, w_p, w_g, emit_xn=True, rstd="act"):
     """patches._tm_prologue for B = 1: x [NN, C] bf16, mask [NN] (0/1), ln_w/ln_b [C], w_p/w_g [2D, C] (bf16).
     Returns (xn [NN, C], a [D, NN], b [D, NN]), or (a, b) with emit_xn=False. x is read once; xn, a, b are written
-    once."""
+    once. rstd: the LayerNorm's 1 / sqrt (RSTD_MODES)."""
     NN, C = x.shape
+    assert rstd in RSTD_MODES, rstd
     D = w_p.shape[0] // 2
     assert C == P and D == P and NN % P == 0, (NN, C, D)
     xn_out = nl.ndarray((NN, C), dtype=x.dtype, buffer=nl.shared_hbm) if emit_xn else None
@@ -159,7 +168,7 @@ def trimul_prologue(x, mask, ln_w, ln_b, w_p, w_g, emit_xn=True):
         ns = f // P
         xt = nl.ndarray((P, ns, C), dtype=x.dtype, buffer=nl.sbuf)
         nisa.dma_copy(dst=xt, src=_pm_view(x, p0, ns, C))
-        xn = _layer_norm_pm(xt, ns, lw4, lb4)
+        xn = _layer_norm_pm(xt, ns, lw4, lb4, rstd)
         if emit_xn:
             nisa.dma_copy(dst=_pm_view(xn_out, p0, ns, C), src=xn)
         _prologue_chunk(xn, p0, f, mask, wpT, wgT, a_out, b_out)
@@ -168,7 +177,7 @@ def trimul_prologue(x, mask, ln_w, ln_b, w_p, w_g, emit_xn=True):
     return a_out, b_out
 
 
-def _epilogue_chunk(o, p0, f, gate_xn, lwo4, lbo4, wpoT, wgoT, res_t):
+def _epilogue_chunk(o, p0, f, gate_xn, lwo4, lbo4, wpoT, wgoT, res_t, rstd="act"):
     """z chunk (pair-major bf16 [P, ns, C]) of the stock epilogue
         out = bf16(bf16(LN_out(o^T) Wpo^T) * bf16(sigmoid(bf16(xn Wgo^T))))   [+ res, rounded to bf16]
     from the channel-major o[:, p0:p0+f] and the pair-major gate input xn (bf16 [P, ns, C])."""
@@ -180,7 +189,7 @@ def _epilogue_chunk(o, p0, f, gate_xn, lwo4, lbo4, wpoT, wgoT, res_t):
     tpo = nl.ndarray((P, ns, D), dtype=o.dtype, buffer=nl.psum)        # o^T, pair-major (bit-exact)
     for t in range(ns):                                                 # slot t: o columns q*ns + t
         nisa.nc_transpose(dst=tpo[:, t, :], data=ot.ap(pattern=[[f, D], [ns, P]], offset=t) if ns > 1 else ot)
-    on = _layer_norm_pm(tpo, ns, lwo4, lbo4)                            # LayerNorm over channels, bf16
+    on = _layer_norm_pm(tpo, ns, lwo4, lbo4, rstd)                        # LayerNorm over channels, bf16
     onT = _to_channel_major(on, ns, D, natural=False)
     xnT = _to_channel_major(gate_xn, ns, C, natural=False)
     ppo = nl.ndarray((P, ns, C), dtype=FP32, buffer=nl.psum)            # [pair, c] = sum_d on[pair, d] Wpo[c, d]
@@ -210,10 +219,12 @@ def _epilogue_setup(ln_w, ln_b, w_po, w_go, D):
 
 
 @nki.jit
-def trimul_epilogue(o, g, ln_w, ln_b, w_po, w_go, res=None, ln_in_w=None, ln_in_b=None):
+def trimul_epilogue(o, g, ln_w, ln_b, w_po, w_go, res=None, ln_in_w=None, ln_in_b=None, rstd="act"):
     """patches._tm_epilogue (res=None) / _tm_epilogue_res for B = 1. o [D, NN] bf16 (bmm output, channel-major),
     g [NN, C] bf16 the gate input: xn itself, or (ln_in_w/ln_in_b given) the pre-LayerNorm x, whose LayerNorm is
-    recomputed here exactly as the prologue computed it. res [NN, C] or None. Returns z [NN, C] channel-last."""
+    recomputed here exactly as the prologue computed it. res [NN, C] or None. Returns z [NN, C] channel-last.
+    rstd: the LayerNorms' 1 / sqrt (RSTD_MODES)."""
+    assert rstd in RSTD_MODES, rstd
     D, NN = o.shape
     C = g.shape[1]
     assert C == P and D == P and NN % P == 0 and g.shape[0] == NN, (D, NN, g.shape)
@@ -227,21 +238,22 @@ def trimul_epilogue(o, g, ln_w, ln_b, w_po, w_go, res=None, ln_in_w=None, ln_in_
         ns = f // P
         gt = nl.ndarray((P, ns, C), dtype=g.dtype, buffer=nl.sbuf)
         nisa.dma_copy(dst=gt, src=_pm_view(g, p0, ns, C))
-        gx = _layer_norm_pm(gt, ns, lwi4, lbi4) if recompute else gt
+        gx = _layer_norm_pm(gt, ns, lwi4, lbi4, rstd) if recompute else gt
         rt = None
         if res is not None:
             rt = nl.ndarray((P, ns, C), dtype=res.dtype, buffer=nl.sbuf)
             nisa.dma_copy(dst=rt, src=_pm_view(res, p0, ns, C))
-        z = _epilogue_chunk(o, p0, f, gx, lwo4, lbo4, wpoT, wgoT, rt)
+        z = _epilogue_chunk(o, p0, f, gx, lwo4, lbo4, wpoT, wgoT, rt, rstd)
         nisa.dma_copy(dst=_pm_view(z_out, p0, ns, C), src=z)
     return z_out
 
 
 @nki.jit
-def trimul_mid(o, xn, ln_w, ln_b, w_po, w_go, res, mask, ln_w2, ln_b2, w_p2, w_g2, emit_xn=True):
+def trimul_mid(o, xn, ln_w, ln_b, w_po, w_go, res, mask, ln_w2, ln_b2, w_p2, w_g2, emit_xn=True, rstd="act"):
     """patches._tm_mid for B = 1 in one kernel: z = res + epilogue(o, xn), then the next prologue of z, from the z
     tile still in SBUF (z is written once and not read back). Returns (z, xn2, a2, b2), or (z, a2, b2) with
-    emit_xn=False."""
+    emit_xn=False. rstd: the LayerNorms' 1 / sqrt (RSTD_MODES)."""
+    assert rstd in RSTD_MODES, rstd
     D, NN = o.shape
     C = xn.shape[1]
     assert C == P and D == P and NN % P == 0, (D, NN, C)
@@ -257,9 +269,9 @@ def trimul_mid(o, xn, ln_w, ln_b, w_po, w_go, res, mask, ln_w2, ln_b2, w_p2, w_g
         nisa.dma_copy(dst=gt, src=_pm_view(xn, p0, ns, C))
         rt = nl.ndarray((P, ns, C), dtype=res.dtype, buffer=nl.sbuf)
         nisa.dma_copy(dst=rt, src=_pm_view(res, p0, ns, C))
-        z = _epilogue_chunk(o, p0, f, gt, lwo4, lbo4, wpoT, wgoT, rt)
+        z = _epilogue_chunk(o, p0, f, gt, lwo4, lbo4, wpoT, wgoT, rt, rstd)
         nisa.dma_copy(dst=_pm_view(z_out, p0, ns, C), src=z)
-        xn2 = _layer_norm_pm(z, ns, lw4, lb4)
+        xn2 = _layer_norm_pm(z, ns, lw4, lb4, rstd)
         if emit_xn:
             nisa.dma_copy(dst=_pm_view(xn_out, p0, ns, C), src=xn2)
         _prologue_chunk(xn2, p0, f, mask, wpT, wgT, a_out, b_out)

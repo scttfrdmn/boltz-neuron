@@ -82,6 +82,41 @@ KNOBS = (
     Knob(P + "V3_BIAS_ADD", "head", ("head", "pair"), ("pair",), requires=((P + "IMPL", "v3"),),
          note="v3: head = one score tile and DVE bias add per head; pair = both heads per add (half the DVE "
               "bias-add instructions, PE and DVE alternate; perf model +26% per call at 960); only with IMPL=v3"),
+    Knob(P + "V3_GATE", "exp", ("exp", "exp_act", "act", "gps"), ("gps", "exp_act", "act"),
+         requires=((P + "IMPL", "v3"),),
+         note="v3: engine of the per-row gate sigmoid: exp = ACT exp, DVE 1 / (1 + e); exp_act = DVE clamp, ACT exp, "
+              "ACT 1 / (e + 1) (no DVE reciprocal); act = ACT sigmoid (table switch per row); gps = GpSimd (window 12: "
+              "GpSimd alone 19 of 80 ms per call at 960); only with IMPL=v3"),
+    Knob(P + "V3_UNIT", "auto", ("auto", "row", "chunk"), ("chunk",), requires=((P + "IMPL", "v3"),),
+         note="v3 score unit: row = all J queries per instruction (auto up to 960), chunk = 512 queries (frees 1-3 "
+              "PSUM banks and 13-24 KiB SBUF at 960 for the buffer knobs); only with IMPL=v3"),
+    Knob(P + "V3_S_BUFS", "1", kind="int", lo=1, hi=4, requires=((P + "IMPL", "v3"),),
+         note="v3: PSUM score tiles per head (2 = double-buffered; fits at 960 only with V3_UNIT=chunk); not swept "
+              "alone, give it in a config. A shape it does not fit falls back (effective impl)"),
+    Knob(P + "V3_PV_BUFS", "2", sweep=("1",), kind="int", lo=1, hi=8, requires=((P + "IMPL", "v3"),),
+         note="v3: PSUM PV groups per batch (one bank each); only with IMPL=v3"),
+    Knob(P + "V3_TP_BUFS", "1", kind="int", lo=1, hi=4, requires=((P + "IMPL", "v3"),),
+         note="v3: PSUM Q / K transpose pairs (2 banks each; 2 fits at 960 only with V3_UNIT=chunk); not swept alone"),
+    Knob(P + "V3_T_BUFS", "2", kind="int", lo=2, hi=4, requires=((P + "IMPL", "v3"),),
+         note="v3: fp32 score buffers in SBUF (3+ fits at 960 only with V3_UNIT=chunk); not swept alone"),
+    Knob(P + "V3_TP_EVICT", "dve", ("dve", "act", "alt"), ("act", "alt"), requires=((P + "IMPL", "v3"),),
+         note="v3: engine of the Q / K transpose evictions (alt = DVE / ACT alternately); only with IMPL=v3"),
+    Knob(P + "V3_SQ_ENGINE", "act", ("act", "dve", "gps"), ("dve",), requires=((P + "IMPL", "v3"),),
+         note="v3: engine of the per-row |q|^2 / |k|^2 squares; only with IMPL=v3"),
+    Knob(P + "V3_I_CHUNK", "0", sweep=("192",), kind="int", lo=0, hi=1024, requires=((P + "IMPL", "v3"),),
+         note="v3 pair rows per call: 0 = K24_I_CHUNK's rule; else min(N, this) when it divides N (1024 = one call "
+              "per graph; at 960 that fits SBUF only with V3_UNIT=chunk, 192 = 5 calls fits the row unit)"),
+    Knob(P + "V3_PV", "pt", ("pt", "vstat"), ("vstat",), requires=((P + "IMPL", "v3"),),
+         note="v3: PV matmul layout: pt = P^T stationary, [V | 1] moving (33 columns; window 12: weight-load bound); "
+              "vstat = [V | 1] stationary, P^T moving (512 queries), O'^T in bf16, PE-transposed back (O and l "
+              "rounded to bf16 before 1 / l); only with IMPL=v3"),
+    Knob(P + "V3_GATE_MUL", "gps", ("gps", "dve"), ("dve",), requires=((P + "IMPL", "v3"),),
+         note="v3: epilogue gate multiply: gps = GpSimd (window 12: ~5 ms per call per core at 960); dve = one DVE "
+              "scalar_tensor_tensor per head, (O * 1/l) * g from PSUM; only with IMPL=v3"),
+    Knob(P + "V3_DMA", "row", ("row", "coalesced", "coalesced_hw"), ("coalesced", "coalesced_hw"),
+         requires=((P + "IMPL", "v3"),),
+         note="v3: per-row loads / stores: row = one DMA per 128-row tile (16 per row at 960); coalesced = the full "
+              "tiles in one access pattern (4 per row); coalesced_hw = stores on the ACT queue's HWDGE; only IMPL=v3"),
     Knob(P + "V2_BIAS_DVE", "0.75", ("0", "0.25", "0.3", "0.4", "0.5", "0.6", "0.7", "0.75", "0.8", "1"),
          ("0", "0.5", "1"), requires=((P + "IMPL", "v2"),),
          note="v2: fraction of score tiles whose bias the DVE adds (rest: identity matmul on the PE); only with "
@@ -203,7 +238,7 @@ def validate(env):
     if env.get(P + "PT") and P + "PT_PE_MAX_N" in env:
         warns.append("K24_PT is set, so K24_PT_PE_MAX_N is ignored")
     v2_only = (P + "V2_BIAS_DVE", P + "V2_NORM", P + "V2_ROWTILE", P + "V2_BIAS")
-    v3_only = (P + "V3_BIAS_ADD",)
+    v3_only = tuple(k.env for k in KNOBS if k.env.startswith(P + "V3_"))
     for impl, only in (("v2", v2_only), ("v3", v3_only)):
         if e[P + "IMPL"] != impl:
             for knob in only:
@@ -215,6 +250,15 @@ def validate(env):
             if cte_only:
                 warns.append(f"{', '.join(cte_only)}: K24_IMPL={impl} uses them only for shapes {impl} does not "
                              "support" + (" and N <= K62_MAX_N" if impl == "v3" else ""))
+    if e[P + "IMPL"] == "v3" and any(k in env for k in v3_only):
+        try:
+            miss = [J for J in V3_CHECK_NS
+                    if J > int(e["BOLTZ_NEURON_K62_MAX_N"]) and _expected(env, J, True)["impl"] != "v3"]
+        except ImportError:     # --list without torch: the kernel's budget (k24_tri_attn.v3_fit) needs boltz_neuron
+            miss = []
+        if miss:
+            warns.append(f"the v3 knobs do not fit the kernel's PSUM / SBUF budget at N = {', '.join(map(str, miss))}"
+                         " (those graphs fall back to the current kernel)")
     if e[P + "IMPL"] == "v3" and int(e["BOLTZ_NEURON_K62_V3_MIN_N"]) > 0:
         warns.append("K24_IMPL=v3 serves N > K62_MAX_N before K-62 v3 (K62_V3_MIN_N then applies to no shape v3 "
                      "supports)")
@@ -526,6 +570,11 @@ def ref_main(a):
     print(PREFIX + json.dumps({"ref": d, **meta}), flush=True)
 
 
+V3_BUF_KNOBS = ("S_BUFS", "PV_BUFS", "TP_BUFS", "T_BUFS")      # k24_tri_attn.v3_fit's order
+V3_CHECK_NS = (544, 704, 960, 1024)                             # validate(): where a v3 knob combination must fit
+V3_KERNEL_KNOBS = V3_BUF_KNOBS + ("TP_EVICT", "SQ_ENGINE", "I_CHUNK")   # v3_unit: the resolved unit
+
+
 def _device_sync(torch):
     f = getattr(getattr(torch, "neuron", None), "synchronize", None)
     if f is None and hasattr(torch, "accelerator"):
@@ -538,7 +587,10 @@ def _effective(K, starting, J):
     lay = K._layout_for(starting, J)
     v2 = K._use_v2(J, HEADS, C_HIDDEN)[0]
     v3 = K._use_v3(J, HEADS, C_HIDDEN)[0]
-    if lay == "v2" or v2 or v3:
+    if v3:
+        ic = K._v3_chunk(J)
+        chunks = [ic] * (J // ic)
+    elif lay == "v2" or v2:
         ic = K.I_CHUNK if J % K.I_CHUNK == 0 else (32 if J % 32 == 0 else J)
         chunks = [ic] * (J // ic)
     else:
@@ -548,7 +600,10 @@ def _effective(K, starting, J):
            "split": K.SPLIT, "pt_pe_max_n": K._PT_PE_MAX_N, "lnc": K.LNC, **K._kernel_opts(J),
            "impl": "v3" if v3 else ("v2" if v2 else "cte"), "v2_bias_dve": K.V2_BIAS_DVE, "v2_norm": K.V2_NORM,
            "v2_rowtile": K.V2_ROWTILE, "v2_bias": K.V2_BIAS, "v3_bias_add": K.V3_BIAS_ADD,
-           "v3_unit": K._v3_unit(J) if v3 else None}
+           "v3_gate": K.V3_GATE, "v3_pv": K.V3_PV, "v3_gate_mul": K.V3_GATE_MUL, "v3_dma": K.V3_DMA,
+           "v3_unit": K._v3_unit(J) if v3 else None,
+           "v3_rows_per_call": K._v3_chunk(J) if v3 else None,
+           **{"v3_" + n.lower(): getattr(K, "V3_" + n) for n in V3_KERNEL_KNOBS}}
     cte = sys.modules.get("boltz_neuron.k24nkilib.core.attention.attention_cte")
     if cte is not None:
         eff.update(qk_rowtile=cte._K24_QK_ROWTILE, rowmax=cte._K24_ROWMAX, bias_mode=cte._K24_BIAS_MODE)
@@ -566,11 +621,22 @@ def _expected(env, J, starting):
         ic = int(e[P + "I_CHUNK"])
         impl = "v2" if k24v2.supported(J, C_HIDDEN, HEADS, ic if J % ic == 0 else (32 if J % 32 == 0 else J))[0] \
             else "cte"
-    elif impl == "v3":       # the rule of k24_tri_attn._use_v3, restated from the env
+    v3_unit = e[P + "V3_UNIT"] if e[P + "V3_UNIT"] != "auto" else ("row" if J <= 960 else "chunk")
+    ic = int(e[P + "I_CHUNK"])
+    v3_ic = min(J, int(e[P + "V3_I_CHUNK"])) if int(e[P + "V3_I_CHUNK"]) else 0
+    if not v3_ic or J % v3_ic:
+        v3_ic = ic if J % ic == 0 else (32 if J % 32 == 0 else J)
+    if impl == "v3":         # the rule of k24_tri_attn._use_v3, restated from the env; the budget is the kernel's own
+        from boltz_neuron.k24_tri_attn import v3_fit
         impl = "v3" if (int(e["BOLTZ_NEURON_K62_MAX_N"]) < J <= 1024 and J % 32 == 0 and C_HIDDEN == 32
-                        and HEADS == 4 and e["NEURON_LOGICAL_NC_CONFIG"] == "2") else "cte"
-    return {"impl": impl, "v3_bias_add": e[P + "V3_BIAS_ADD"],
-            "v3_unit": ("row" if J <= 960 else "chunk") if impl == "v3" else None,
+                        and HEADS == 4 and e["NEURON_LOGICAL_NC_CONFIG"] == "2"
+                        and v3_fit(J, v3_ic, v3_unit, *(int(e[P + "V3_" + n]) for n in V3_BUF_KNOBS),
+                                   pv=e[P + "V3_PV"])[0]) else "cte"
+    return {"impl": impl, "v3_bias_add": e[P + "V3_BIAS_ADD"], "v3_gate": e[P + "V3_GATE"], "v3_pv": e[P + "V3_PV"],
+            "v3_gate_mul": e[P + "V3_GATE_MUL"], "v3_dma": e[P + "V3_DMA"],
+            "v3_unit": v3_unit if impl == "v3" else None, "v3_rows_per_call": v3_ic if impl == "v3" else None,
+            **{"v3_" + n.lower(): (int(e[P + "V3_" + n]) if n in V3_BUF_KNOBS + ("I_CHUNK",) else e[P + "V3_" + n])
+               for n in V3_KERNEL_KNOBS},
             "v2_bias_dve": float(e[P + "V2_BIAS_DVE"]), "v2_norm": e[P + "V2_NORM"],
             "v2_rowtile": e[P + "V2_ROWTILE"] == "1", "v2_bias": e[P + "V2_BIAS"], "layout": lay,
             "i_chunk": int(e[P + "I_CHUNK"]),
