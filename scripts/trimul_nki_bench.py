@@ -253,7 +253,7 @@ def worker(a):
             calls, chain_fns = _graph_calls(P, torch, n, dev, lay, z, pm, tok, s)
             for name in a.graphs:
                 row = {"phase": a.phase, "mode": a.mode, "graph": name, "N": n, "pad": a.pad, "weights": wsrc,
-                       "tail": a.tail if a.mode != "stock" else None}
+                       "tail": a.tail if a.mode in ("nki", "nki_fused") else None}
                 try:
                     t = time.perf_counter()
                     calls[name]()

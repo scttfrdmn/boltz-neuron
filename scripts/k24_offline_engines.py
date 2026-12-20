@@ -230,7 +230,7 @@ def analyze(d, nc="nc00", top=6):
             except OSError:
                 src_cache[path] = []
         lines = src_cache.get(path, [])
-        txt = lines[int(ln) - 1].strip() if ln.isdigit() and int(ln) <= len(lines) else ""
+        txt = lines[int(ln) - 1].strip() if ln.isdigit() and 1 <= int(ln) <= len(lines) else ""
         return f"L{ln} {txt[:60]}"
 
     engines = {}
