@@ -82,6 +82,9 @@ KNOBS = (
     Knob(P + "V3_BIAS_ADD", "head", ("head", "pair"), ("pair",), requires=((P + "IMPL", "v3"),),
          note="v3: head = one score tile and DVE bias add per head; pair = both heads per add (half the DVE "
               "bias-add instructions, PE and DVE alternate; perf model +26% per call at 960); only with IMPL=v3"),
+    Knob(P + "V3_GATE", "exp", ("exp", "act", "gps"), ("gps", "act"), requires=((P + "IMPL", "v3"),),
+         note="v3: engine of the per-row gate sigmoid: exp = ACT exp, DVE 1 / (1 + e); act = ACT sigmoid (table switch "
+              "per row); gps = GpSimd (window 12: GpSimd alone 19 of 80 ms per call at 960); only with IMPL=v3"),
     Knob(P + "V2_BIAS_DVE", "0.75", ("0", "0.25", "0.3", "0.4", "0.5", "0.6", "0.7", "0.75", "0.8", "1"),
          ("0", "0.5", "1"), requires=((P + "IMPL", "v2"),),
          note="v2: fraction of score tiles whose bias the DVE adds (rest: identity matmul on the PE); only with "
@@ -203,7 +206,7 @@ def validate(env):
     if env.get(P + "PT") and P + "PT_PE_MAX_N" in env:
         warns.append("K24_PT is set, so K24_PT_PE_MAX_N is ignored")
     v2_only = (P + "V2_BIAS_DVE", P + "V2_NORM", P + "V2_ROWTILE", P + "V2_BIAS")
-    v3_only = (P + "V3_BIAS_ADD",)
+    v3_only = (P + "V3_BIAS_ADD", P + "V3_GATE")
     for impl, only in (("v2", v2_only), ("v3", v3_only)):
         if e[P + "IMPL"] != impl:
             for knob in only:
@@ -548,7 +551,7 @@ def _effective(K, starting, J):
            "split": K.SPLIT, "pt_pe_max_n": K._PT_PE_MAX_N, "lnc": K.LNC, **K._kernel_opts(J),
            "impl": "v3" if v3 else ("v2" if v2 else "cte"), "v2_bias_dve": K.V2_BIAS_DVE, "v2_norm": K.V2_NORM,
            "v2_rowtile": K.V2_ROWTILE, "v2_bias": K.V2_BIAS, "v3_bias_add": K.V3_BIAS_ADD,
-           "v3_unit": K._v3_unit(J) if v3 else None}
+           "v3_gate": K.V3_GATE, "v3_unit": K._v3_unit(J) if v3 else None}
     cte = sys.modules.get("boltz_neuron.k24nkilib.core.attention.attention_cte")
     if cte is not None:
         eff.update(qk_rowtile=cte._K24_QK_ROWTILE, rowmax=cte._K24_ROWMAX, bias_mode=cte._K24_BIAS_MODE)
@@ -569,7 +572,7 @@ def _expected(env, J, starting):
     elif impl == "v3":       # the rule of k24_tri_attn._use_v3, restated from the env
         impl = "v3" if (int(e["BOLTZ_NEURON_K62_MAX_N"]) < J <= 1024 and J % 32 == 0 and C_HIDDEN == 32
                         and HEADS == 4 and e["NEURON_LOGICAL_NC_CONFIG"] == "2") else "cte"
-    return {"impl": impl, "v3_bias_add": e[P + "V3_BIAS_ADD"],
+    return {"impl": impl, "v3_bias_add": e[P + "V3_BIAS_ADD"], "v3_gate": e[P + "V3_GATE"],
             "v3_unit": ("row" if J <= 960 else "chunk") if impl == "v3" else None,
             "v2_bias_dve": float(e[P + "V2_BIAS_DVE"]), "v2_norm": e[P + "V2_NORM"],
             "v2_rowtile": e[P + "V2_ROWTILE"] == "1", "v2_bias": e[P + "V2_BIAS"], "layout": lay,
