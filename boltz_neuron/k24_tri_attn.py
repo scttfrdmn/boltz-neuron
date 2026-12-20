@@ -92,6 +92,11 @@ if V3_GATE not in ("exp", "exp_act", "act", "gps"):
 V3_PV = os.environ.get("BOLTZ_NEURON_K24_V3_PV", "pt").strip().lower() or "pt"
 if V3_PV not in ("pt", "vstat"):
     raise ValueError(f"BOLTZ_NEURON_K24_V3_PV={V3_PV!r}: valid 'pt' (default) or 'vstat'")
+# V3_GATE_MUL: the epilogue's gate multiply (k24v3_attention gate_mul): gps (default; window 12 at 960: ~5 ms per call
+# per core on GpSimd) or dve ((O * 1/l) * g in one DVE op per head; nothing left on GpSimd in the epilogue).
+V3_GATE_MUL = os.environ.get("BOLTZ_NEURON_K24_V3_GATE_MUL", "gps").strip().lower() or "gps"
+if V3_GATE_MUL not in ("gps", "dve"):
+    raise ValueError(f"BOLTZ_NEURON_K24_V3_GATE_MUL={V3_GATE_MUL!r}: valid 'gps' (default) or 'dve'")
 V3_MAX_N = 1024           # k24v3_kernel.plan's limit
 V3_ROW_MAX_N = 960        # SBUF: the one-row score unit fits up to 960 tokens (183 KiB / partition); 512-query chunks
                           # above
@@ -132,6 +137,10 @@ V3_TP_BUFS = _env_int("BOLTZ_NEURON_K24_V3_TP_BUFS", 1, 1, 4)
 V3_T_BUFS = _env_int("BOLTZ_NEURON_K24_V3_T_BUFS", 2, 2, 4)
 V3_TP_EVICT = _env_choice("BOLTZ_NEURON_K24_V3_TP_EVICT", "dve", ("dve", "act", "alt"))
 V3_SQ_ENGINE = _env_choice("BOLTZ_NEURON_K24_V3_SQ_ENGINE", "act", ("act", "dve", "gps"))
+# V3_DMA: the per-row natural-block loads and output stores (k24v3_attention dma): row (default; 2 x 8 DMAs per row at
+# 960 on the sync queue, window 12: Sync alone ~5 ms per call per core), coalesced (2 + 2: the 128-row tiles in one
+# access pattern) or coalesced_hw (coalesced, the stores on the ACT queue's hardware DGE).
+V3_DMA = _env_choice("BOLTZ_NEURON_K24_V3_DMA", "row", ("row", "coalesced", "coalesced_hw"))
 V3_I_CHUNK = _env_int("BOLTZ_NEURON_K24_V3_I_CHUNK", 0, 0, V3_MAX_N)
 _v3_plan_mod = None
 
@@ -535,7 +544,7 @@ def _forward_fn_k24v3(x, mask, ln_w, ln_b, w_tri, w_q, w_k, w_v, w_g, w_o, start
     dge = _kernel_opts(J)["k24_dge"]
     kw = dict(unit=_v3_unit(J), s_bufs=V3_S_BUFS, pv_bufs=V3_PV_BUFS, tp_bufs=V3_TP_BUFS, t_bufs=V3_T_BUFS,
               tp_evict=V3_TP_EVICT, bias_add=V3_BIAS_ADD, sq_engine=V3_SQ_ENGINE, dge=dge, gate_engine=V3_GATE,
-              pv=V3_PV)
+              pv=V3_PV, gate_mul=V3_GATE_MUL, dma=V3_DMA)
     outs = [kern(qkvg[c], tri, tok, rows[c], scale=1.0 / math.sqrt(D), transposed=not starting, **kw)
             for c in range(nc)]
     o = torch.cat(outs, 0 if starting else 1) if nc > 1 else outs[0]                     # [A, Bn, H D]

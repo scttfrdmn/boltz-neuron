@@ -41,6 +41,8 @@ window step 1).
       132 * ci bytes.
   R5  tiling (doc: nc_matmul tile_size / tile_position, as k24v2_kernel._tile uses them): tile_size entries in
       {32, 64, 128}, tile_position a multiple of tile_size, and the stationary partitions within tile_size[0].
+  R7  DMAs (doc: nisa.dma_copy): source and destination element counts must match, and engine= needs
+      dge_mode=hwdge. HBM access patterns (tensor.ap) are resolved to their element sets; out of bounds raises.
   W1  read of unwritten SBUF: a warning, not an error. Kernels may read padding they later ignore.
 lint() codes: L1 = nc_matmul without accumulate=. It is a warning when the destination is allocated outside every
 enclosing loop (R2b), info when allocated inside one (R2c). L2 = R3a, L3 = R3b, L4 = R4 (free-dim offset stride not
@@ -200,6 +202,18 @@ class Tile:
     def permute(self, dims):
         return self.view().permute(dims)
 
+    def ap(self, pattern, offset=0):
+        """nki's explicit access pattern: [[stride, num], ...] over the tile's flat elements (the first pair is the
+        partition dim), offset in elements. HBM tensors only here; an out-of-bounds pattern raises."""
+        if self.buffer != "hbm":
+            raise TypeError("nki_strict: .ap() is supported on HBM tensors only")
+        off = np.asarray(int(offset), np.int64)
+        for st, n in pattern:
+            off = np.add.outer(off, int(st) * np.arange(int(n), dtype=np.int64))
+        if off.size and (int(off.min()) < 0 or int(off.max()) >= int(np.prod(self.shape))):
+            raise StrictError(f"nki_strict: access pattern {pattern} offset {offset} outside {self.name}{self.shape}")
+        return APView(self, np.unravel_index(off, self.shape), off.shape)
+
 
 class View:
     def __init__(self, tile, idx, post=()):
@@ -264,6 +278,30 @@ class View:
                 assert sub.step == 1 or len(sub) <= 1, "nki_strict: strided view slices are not supported"
                 out[d] = slice(sub.start, sub.start + len(sub)) if len(sub) else slice(0, 0)
         return View(self.tile, tuple(out))
+
+
+class APView(View):
+    """Tile.ap(): the element set as a fancy index (shape = the pattern's counts); no further slicing."""
+
+    def __init__(self, tile, idx, shape):
+        super().__init__(tile, idx)
+        self._shape = tuple(shape)
+
+    @property
+    def shape(self):
+        return self._shape
+
+    def partitions(self):
+        return self._shape[0] if self._shape else 1
+
+    def byte_range(self):
+        raise TypeError("nki_strict: byte_range of an HBM access pattern")
+
+    def __getitem__(self, idx):
+        raise TypeError("nki_strict: slicing an access pattern is not supported")
+
+    def _with(self, t):
+        raise TypeError("nki_strict: expand / broadcast / permute of an access pattern is not supported")
 
 
 def _v(x):
@@ -357,6 +395,38 @@ def _transpose_in(op, x):
         _T["tr"].flag(*r, op, f"{v.tile.name}{v.shape}")
 
 
+# Keyword arguments of the nki.isa calls the stand-in knows, from nki 0.8.0 (SDK 2.34) inspect.signature. A keyword
+# outside the set raises TypeError, as the real call does (gate_mul="dve" first passed scalar_tensor_tensor(engine=),
+# which nki 0.8 rejects: the instruction is Vector-engine only).
+REAL_KW = {
+    "dma_copy": {"dst", "src", "priority", "oob_mode", "dge_mode", "engine", "name", "dma_engines"},
+    "dma_transpose": {"dst", "src", "axes", "priority", "dge_mode", "oob_mode", "name"},
+    "tensor_copy": {"dst", "src", "engine", "name"},
+    "memset": {"dst", "value", "engine", "name"},
+    "tensor_scalar": {"dst", "data", "op0", "operand0", "reverse0", "op1", "operand1", "reverse1", "engine", "name"},
+    "tensor_tensor": {"dst", "data1", "data2", "op", "engine", "name"},
+    "scalar_tensor_tensor": {"dst", "data", "op0", "operand0", "op1", "operand1", "reverse0", "reverse1", "reduce_cmd",
+                             "reduce_op", "reduce_res", "name"},
+    "tensor_scalar_reduce": {"dst", "data", "op0", "operand0", "reduce_op", "reduce_res", "reverse0", "reduce_cmd",
+                             "reduce_init", "reduce_res_negate", "name"},
+    "tensor_reduce": {"dst", "op", "data", "axis", "negate", "keepdims", "name", "engine"},
+    "activation": {"dst", "op", "data", "bias", "scale", "reduce_op", "reduce_res", "reduce_cmd", "engine", "name"},
+    "reciprocal": {"dst", "data", "name"},
+    "nc_stream_shuffle": {"dst", "src", "shuffle_mask", "name"},
+    "iota": {"dst", "pattern", "offset", "channel_multiplier", "name"},
+    "tensor_partition_reduce": {"dst", "op", "data", "name"},
+    "nc_matmul": {"dst", "stationary", "moving", "is_stationary_onezero", "is_moving_onezero", "is_transpose",
+                  "accumulate", "tile_position", "tile_size", "perf_mode", "name"},
+    "nc_transpose": {"dst", "data", "engine", "name"},
+}
+
+
+def _check_kw(op, kw):
+    bad = sorted(set(kw) - REAL_KW.get(op.split("(")[0], set(kw)))
+    if bad:
+        raise TypeError(f"{op}() got unexpected keyword argument(s) {bad} (nki 0.8 signature)")
+
+
 class _Names:
     """Attribute namespace returning a constant per name (ops, engines, dge modes, reduce commands)."""
 
@@ -416,6 +486,7 @@ def _make_fake():
     def nc_matmul(dst, stationary, moving, accumulate=None, is_transpose=False, tile_position=None, tile_size=None,
                   **kw):
         op = "nc_matmul(is_transpose)" if is_transpose else "nc_matmul"
+        _check_kw("nc_matmul", kw)
         count(op)
         tr = _T["tr"]
         _read(op, stationary, moving)
@@ -440,6 +511,7 @@ def _make_fake():
 
     def nc_transpose(dst, data, engine=None, **kw):
         op = "nc_transpose"
+        _check_kw(op, kw)
         count(op)
         _read(op, data)
         _transpose_in(op, data)
@@ -452,9 +524,16 @@ def _make_fake():
 
     def simple(op, dsts, srcs):
         def f(*a, **kw):
+            _check_kw(op, kw)
             count(op)
             vals = dict(zip(f.params, a))
             vals.update(kw)
+            if op == "dma_copy":
+                d, s_ = _v(vals.get("dst")), _v(vals.get("src"))
+                if d is not None and s_ is not None and math.prod(d.shape) != math.prod(s_.shape):
+                    _T["tr"].flag("R7", f"dma_copy element counts differ: dst {d.shape} src {s_.shape}", op)
+                if "engine" in kw and str(kw.get("dge_mode")) != "dge_mode.hwdge":
+                    _T["tr"].flag("R7", "dma_copy engine= without dge_mode=hwdge", op)
             _read(op, *[vals.get(s) for s in srcs])
             _write(op, *[vals.get(d) for d in dsts])
         return f

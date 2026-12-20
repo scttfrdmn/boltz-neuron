@@ -155,3 +155,21 @@ def test_lint_v2_and_k62():
     assert warn == [("L4", n) for n in tp_lines]                 # pt=mix / pt=pe only (not the device default)
     info_l1 = [f for f in k62 if f.rule == "L1"]
     assert len(info_l1) == 1 and info_l1[0].severity == "info" and info_l1[0].func == "tri_attn_shift"
+
+
+def test_stand_in_rejects_keywords_nki_rejects():
+    """The stand-in's nisa calls take only nki 0.8's keyword arguments (scalar_tensor_tensor has no engine=)."""
+    _, nl, nisa = S._make_fake()
+    t = S.Tile((128, 4), S._DTYPES["float32"], "sbuf", "t", written=True)
+    tr = S.Trace("x", strict=True, nprog=1)
+    S._T["tr"] = tr
+    try:
+        nisa.scalar_tensor_tensor(dst=t, data=t, op0=nl.multiply, operand0=1.0, op1=nl.multiply, operand1=t)
+        with pytest.raises(TypeError, match="engine"):
+            nisa.scalar_tensor_tensor(dst=t, data=t, op0=nl.multiply, operand0=1.0, op1=nl.multiply, operand1=t,
+                                      engine=nisa.vector_engine)
+        with pytest.raises(TypeError, match="engine"):
+            nisa.reciprocal(dst=t, data=t, engine=nisa.vector_engine)
+        nisa.tensor_scalar(dst=t, data=t, op0=nl.add, operand0=1.0, engine=nisa.vector_engine)
+    finally:
+        S._T["tr"] = None

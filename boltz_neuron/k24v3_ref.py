@@ -247,6 +247,8 @@ class Emulated:
         assert tok.dtype == F32 and tuple(tok.shape) == (1, J) and rows.dtype == F32 and tuple(rows.shape) == (1, I)
         assert abs(scale - 1.0 / math.sqrt(D)) < 1e-12, scale
         assert pv in ("pt", "vstat"), pv
+        assert kw.get("gate_mul", "gps") in ("gps", "dve"), kw     # bit-identical either way: no emulator change
+        assert kw.get("dma", "row") in ("row", "coalesced", "coalesced_hw"), kw       # the same, by construction
         self.calls.append({"rows": I, "J": J, "transposed": transposed, "pv": pv, **kw})
         q, k, v, g = unfuse(qkvg, H)
         out = v3(q, k, v, g, tri, tok.view(-1) > 0, rows.view(-1) > 0, H, shift="row", g_pre=True, offset=offset,

@@ -5,6 +5,7 @@ the emulator run in nki.simulate on a host with the SDK (tests/test_k24v3_sim.py
 import math
 import os
 
+import numpy as np
 import pytest
 import torch
 
@@ -125,7 +126,13 @@ def test_strict_trace_clean(J, I, transposed, unit):
                                   (416, dict(pv="vstat", pv_bufs=1, tp_bufs=2)),
                                   (384, dict(pv="vstat", unit="chunk", pv_bufs=3)),
                                   (960, dict(pv="vstat", bias_add="pair", unit="chunk", s_bufs=2)),
-                                  (672, dict(pv="vstat", tp_evict="alt", gate_engine="gps"))], ids=str)
+                                  (672, dict(pv="vstat", tp_evict="alt", gate_engine="gps")),
+                                  (960, dict(gate_mul="dve")), (416, dict(gate_mul="dve", unit="chunk")),
+                                  (960, dict(gate_mul="dve", pv="vstat")),
+                                  (672, dict(gate_mul="dve", pv="vstat", unit="chunk", gate_engine="exp_act")),
+                                  (960, dict(dma="coalesced")), (960, dict(dma="coalesced_hw", gate_mul="dve")),
+                                  (1024, dict(dma="coalesced", unit="chunk", pv="vstat"))],
+                         ids=str)
 def test_strict_trace_knobs(J, kw):
     tr = _trace(J, 2, False, **kw)
     assert tr.report() == [], S.format_trace(tr)
@@ -212,3 +219,77 @@ def test_vstat_pe_counts(monkeypatch, unit):
 def test_lint_clean():
     bad = [x for x in S.lint(KF, {"D": 32}) if x.severity != "info"]
     assert bad == [], bad
+
+
+def test_gate_mul_dve_leaves_gpsimd_out_of_the_epilogue():
+    """gate_mul="dve": the epilogue's O / l (DVE) and gate multiply (GpSimd), one op each per (row, q-block) for both
+    heads, become one DVE scalar_tensor_tensor per (row, q-block, head): the same instruction count, none on GpSimd."""
+    for pv in ("pt", "vstat"):
+        base, dve = _trace(960, 2, False, pv=pv), _trace(960, 2, False, pv=pv, gate_mul="dve")
+        assert base.report() == [] and dve.report() == []
+        nfin = base.nprog * 2 * 2 * math.ceil(960 / 128)       # programs x rows x heads x query blocks
+        assert base.ops.get("scalar_tensor_tensor", 0) == 0
+        assert dve.ops["scalar_tensor_tensor"] == nfin
+        assert base.ops["tensor_tensor"] - dve.ops["tensor_tensor"] == nfin
+        assert sum(base.ops.values()) == sum(dve.ops.values())
+
+
+def _dma_map(J, I, transposed, **kw):
+    """The qkvg loads and output stores of one strict trace: an int64 array of (src tile, src element, dst tile, dst
+    element) rows, sorted, with tiles by allocation order (inputs first), elements flat and paired in the iteration
+    order of the two views. The tri / tok / rows DMAs do not change with dma= and are left out."""
+    mod = S.load_kernel_module(KF)
+    args = [S.hbm((J, I, 4 * H * D) if transposed else (I, J, 4 * H * D)), S.hbm((J, J, H)),
+            S.hbm((1, J), "float32"), S.hbm((1, I), "float32")]
+    order = {id(t): n for n, t in enumerate(args)}
+    keep = list(args)                   # no id reuse: every tile stays alive for the trace
+    nl, nisa = mod._nki_strict_nl, mod.nisa
+    alloc, dma = nl.ndarray, nisa.dma_copy
+    rows = []
+
+    def ndarray(*a, **k):
+        t = alloc(*a, **k)
+        order[id(t)] = len(order)
+        keep.append(t)
+        return t
+
+    def flat(v):
+        v = S._v(v)
+        if isinstance(v, S.APView):
+            return v.tile, np.ravel_multi_index(v.idx, v.tile.shape).ravel()
+        return v.tile, np.arange(v.tile.state.size).reshape(v.tile.shape)[v.idx].ravel()
+
+    def dma_copy(dst, src, **k):
+        (dt, de), (st, se) = flat(dst), flat(src)
+        assert de.size == se.size
+        if st is args[0] or (dt.buffer == "hbm" and dt is not args[0]):
+            n = se.size
+            rows.append(np.stack([np.full(n, order[id(st)]), se, np.full(n, order[id(dt)]), de], 1))
+        return dma(dst=dst, src=src, **k)
+
+    nl.ndarray, nisa.dma_copy = ndarray, dma_copy
+    tr = S.Trace(os.path.abspath(KF), strict=True, nprog=2)
+    S._T["tr"] = tr
+    try:
+        for pid in range(2):
+            tr.pid = pid
+            mod.k24v3_attention(*args, scale=D ** -0.5, transposed=transposed, **kw)
+    finally:
+        S._T["tr"] = None
+    assert tr.report() == [], S.format_trace(tr)
+    m = np.concatenate(rows).astype(np.int64)
+    return m[np.lexsort(m.T[::-1])], tr.ops["dma_copy"]
+
+
+@pytest.mark.parametrize("J", [96, 416, 672, 960, 1024])
+@pytest.mark.parametrize("transposed", [False, True], ids=["start", "end"])
+@pytest.mark.parametrize("dma", ["coalesced", "coalesced_hw"])
+def test_dma_coalesced_moves_the_same_elements(J, transposed, dma):
+    """dma="coalesced": the same (HBM element, SBUF element) pairs as the per-tile DMAs, in 2 + 2 DMAs per row
+    (1 + 1 when J is a multiple of 128; per tile when there is one full tile)."""
+    base, nb = _dma_map(J, 3, transposed)
+    co, nc = _dma_map(J, 3, transposed, dma=dma)
+    assert co.shape == base.shape and (co == base).all()
+    full, tail = J // 128, int(J % 128 != 0)
+    per_row = (2 * (1 + tail) if full > 1 else 2 * (full + tail))
+    assert nb - nc == 2 * 3 * (2 * (full + tail) - per_row)          # programs x rows x (loads + stores saved)
